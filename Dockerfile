@@ -42,6 +42,10 @@ RUN cmake -B build -G Ninja \
     -Denable-sqlite=ON \
     -Denable-mysql=OFF \
     -Denable-postgresql=OFF \
+    -DWITH_BOOST=OFF \
+    -DSOCI_TESTS=OFF \
+    -DSOCI_STATIC=ON \
+    -DSOCI_SHARED=OFF \
     -Dwarnings-as-errors=OFF \
     -DRUSTPTT_SERVER_DENOISE=ON \
     -DRUSTPTT_DENOISE_LIB=/src/rust/rustptt-denoise/target/release/librustptt_denoise.so \
