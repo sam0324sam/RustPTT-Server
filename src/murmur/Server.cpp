@@ -1057,6 +1057,10 @@ void Server::run() {
 
 							Mumble::Protocol::PingData pingData = m_udpDecoder.getPingData();
 							if (!pingData.requestAdditionalInformation && !pingData.containsAdditionalInformation) {
+								// Allow clients waking from cellular TCP standby to re-enable UDP voice delivery
+								// with a single authenticated UDP ping (zero audio side-effects).
+								u->aiUdpFlag = 1;
+
 								// At this point here, we only want to handle connectivity pings
 								std::span< const Mumble::Protocol::byte > encodedPing =
 									handlePing(m_udpDecoder, m_udpPingEncoder, false);
