@@ -10,7 +10,7 @@ name = "rustptt_denoise"
 crate-type = ["cdylib"]
 
 [dependencies]
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", default-features = false, features = ["tract", "default-model-ll"] }
+df = { package = "deep_filter", git = "https://github.com/Rikorose/DeepFilterNet", default-features = false, features = ["tract", "default-model-ll"] }
 ndarray = "0.15"
 # Pin tract 0.21.4 to match Rikorose/DeepFilterNet's Cargo.lock (later 0.21.x broke ndarray/symbol_table)
 tract-core = "=0.21.4"

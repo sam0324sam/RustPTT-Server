@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::c_int;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use deep_filter::tract::{DfParams, DfTract, ReduceMask, RuntimeParams};
+use df::tract::{DfParams, DfTract, ReduceMask, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
 
 const SAMPLE_RATE: c_int = 48_000;
