@@ -1,0 +1,26 @@
+# RustPTT-Server NAS deployment (cellular power-save profile).
+#
+# Uses the official mumble-server image; the only RustPTT-specific server change is
+# the inactivity timeout, which the image exposes as MUMBLE_CONFIG_TIMEOUT.
+# See README.md in this directory before switching an existing server over.
+services:
+  mumble-server:
+    image: mumblevoip/mumble-server:latest
+    container_name: rustptt-server
+    restart: unless-stopped
+    ports:
+      - "64738:64738/tcp"
+      - "64738:64738/udp"
+    env_file:
+      - .env
+    environment:
+      # RustPTT cellular TCP standby pings every 120s; 2 missed pings = 240s < 300s.
+      # Must stay >= 250. Stock Mumble default is 30, the old NAS profile used 75.
+      MUMBLE_CONFIG_TIMEOUT: "300"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -92,7 +92,9 @@ static HANDLE loadQoS() {
 MetaParams::MetaParams() {
 	qsPassword       = QString();
 	usPort           = Mumble::DEFAULT_PORT;
-	iTimeout         = 30;
+	// RustPTT: 300s lets cellular PTT clients idle on TCP with a 120s keepalive (2 missed pings = 240s)
+	// instead of waking the LTE radio every ~25s. Stock Mumble uses 30s.
+	iTimeout         = 300;
 	handshakeTimeout = std::chrono::seconds(10);
 	// This represents the maximum possible bandwidth using 10 ms audio TCP packets with position data
 	// (restricted by the maximum bitrate Opus supports)
