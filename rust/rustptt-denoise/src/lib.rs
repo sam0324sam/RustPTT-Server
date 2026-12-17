@@ -177,6 +177,14 @@ struct SpeakerDenoiseState {
     dec: *mut OpusDecoderRaw,
     enc: *mut OpusEncoderRaw,
     df: DfTract,
+    /// Snapshot of `df` taken right after construction, restored at every utterance reset.
+    /// `DfTract::init()` (deep_filter rev 7b14b89) does not clear its noisy-spectrum ring buffer
+    /// `rolling_spec_buf_x`: every call appends `df_order` zero frames behind the old ones, and the
+    /// deep-filter stage reads the oldest frames from the front. Each reset therefore delayed the
+    /// 0-5 kHz band by another ~50 ms, and a new PTT utterance replayed the previous one's tail
+    /// (seconds of old speech after enough utterances). Cloning the pristine model resets that
+    /// buffer, the STFT memory, the normalisation state and the RNN states in one step.
+    df_pristine: DfTract,
     leveler: PostDenoiseLeveler,
     last_frame_number: Option<u64>,
     last_packet_at: Option<Instant>,
@@ -260,6 +268,7 @@ impl SpeakerDenoiseState {
         Ok(Self {
             dec,
             enc,
+            df_pristine: df.clone(),
             df,
             leveler: PostDenoiseLeveler::new(),
             last_frame_number: None,
@@ -273,8 +282,8 @@ impl SpeakerDenoiseState {
         })
     }
 
-    /// Resets per-utterance RNN/STFT, leveler, sequence guard and Opus codec state in < 0.1 ms
-    /// without rebuilding the compiled DeepFilterNet3 tract graph (~930 ms).
+    /// Resets per-utterance DeepFilterNet3 (pristine clone), leveler, sequence guard and Opus codec
+    /// state in ~0.5 ms without rebuilding the compiled DeepFilterNet3 tract graph (~930 ms).
     fn reset_utterance(&mut self) {
         let s = std::mem::take(&mut self.stats);
         if s.packets > 0 {
@@ -289,7 +298,7 @@ impl SpeakerDenoiseState {
                 s.arrival_lag_max_ms,
             );
         }
-        let _ = self.df.init();
+        self.df.clone_from(&self.df_pristine);
         self.leveler.reset();
         self.last_frame_number = None;
         self.last_packet_at = None;
@@ -619,5 +628,76 @@ pub unsafe extern "C" fn rustptt_denoise_opus_packet(
 pub extern "C" fn rustptt_denoise_remove_session(session_id: u32) {
     if let Some(eng) = ENGINE.get() {
         eng.remove_session(session_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOPS_PER_UTTERANCE: usize = 100; // 1 s
+
+    /// Voiced speech-like signal: 140 Hz harmonic series with a 4 Hz syllable envelope.
+    fn voiced_hop(hop_index: usize) -> Vec<f32> {
+        (0..HOP_SIZE)
+            .map(|i| {
+                let t = (hop_index * HOP_SIZE + i) as f32 / SAMPLE_RATE as f32;
+                let env = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 4.0 * t).sin();
+                let voice: f32 = (1..=20)
+                    .map(|k| (2.0 * std::f32::consts::PI * 140.0 * k as f32 * t).sin() / k as f32)
+                    .sum();
+                0.15 * env * voice
+            })
+            .collect()
+    }
+
+    /// Microphone noise floor around -65 dBFS (deterministic LCG).
+    fn quiet_hop(seed: &mut u32) -> Vec<f32> {
+        (0..HOP_SIZE)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (*seed >> 8) as f32 / (1u32 << 24) as f32 * 1e-3 - 5e-4
+            })
+            .collect()
+    }
+
+    fn enhance(state: &mut SpeakerDenoiseState, noisy: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; HOP_SIZE];
+        let noisy_view = ArrayView2::from_shape((1, HOP_SIZE), noisy).unwrap();
+        let enh_view = ArrayViewMut2::from_shape((1, HOP_SIZE), &mut out[..]).unwrap();
+        state.df.process(noisy_view, enh_view).unwrap();
+        out
+    }
+
+    fn dbfs(samples: &[f32]) -> f32 {
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        20.0 * (rms + 1e-12).log10()
+    }
+
+    /// Regression: after many PTT utterances, a silent utterance must not replay the tail of the
+    /// previous one. deep_filter's `DfTract::init()` never clears its noisy-spectrum ring buffer,
+    /// so each reset used to delay the deep-filter band by another ~50 ms and leak old speech.
+    #[test]
+    fn utterance_reset_does_not_replay_previous_speech() {
+        let cfg = DenoiseConfig {
+            enabled: true,
+            atten_limit_db: 30.0,
+            bitrate: 32_000,
+            post_filter_beta: 0.0,
+        };
+        let mut state = SpeakerDenoiseState::new(cfg).expect("state");
+        for utterance in 0..15 {
+            for hop in 0..HOPS_PER_UTTERANCE {
+                enhance(&mut state, &voiced_hop(utterance * HOPS_PER_UTTERANCE + hop));
+            }
+            state.reset_utterance();
+        }
+
+        let mut seed = 1u32;
+        let silent_out: Vec<f32> = (0..HOPS_PER_UTTERANCE)
+            .flat_map(|_| enhance(&mut state, &quiet_hop(&mut seed)))
+            .collect();
+        let level = dbfs(&silent_out);
+        assert!(level < -50.0, "silent utterance after resets leaked {level:.1} dBFS of old speech");
     }
 }
