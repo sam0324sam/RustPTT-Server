@@ -1,11 +1,10 @@
-# RustPTT-Server NAS deployment (cellular power-save profile).
+# RustPTT-Server NAS deployment (cellular power-save profile + server-side DeepFilterNet3).
 #
-# Uses the official mumble-server image; the only RustPTT-specific server change is
-# the inactivity timeout, which the image exposes as MUMBLE_CONFIG_TIMEOUT.
-# See README.md in this directory before switching an existing server over.
+# Drop-in replacement for mumblevoip/mumble-server: same /data volume and MUMBLE_CONFIG_* variables.
+# Use the :avx2 tag on CPUs with AVX2. See README.md in this directory before switching over.
 services:
   mumble-server:
-    image: mumblevoip/mumble-server:latest
+    image: ghcr.io/sam0324sam/rustptt-server:latest
     container_name: rustptt-server
     restart: unless-stopped
     ports:
@@ -17,6 +16,8 @@ services:
       # RustPTT cellular TCP standby pings every 120s; 2 missed pings = 240s < 300s.
       # Must stay >= 250. Stock Mumble default is 30, the old NAS profile used 75.
       MUMBLE_CONFIG_TIMEOUT: "300"
+      # Server-side DeepFilterNet3 denoise (set to "false" to forward voice untouched).
+      RUSTPTT_DENOISE_ENABLED: "true"
     volumes:
       - ./data:/data
     logging:

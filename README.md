@@ -1,154 +1,127 @@
-![Mumble screenshot](screenshots/Mumble.png)
+# RustPTT-Server — RustPTT 對講機專用的 Mumble 伺服器
 
-# Mumble - Open Source voice-chat software
+> **RustPTT-Server** 是 [Mumble](https://github.com/mumble-voip/mumble) 伺服器（`mumble-server`，舊稱 Murmur）的衍生版本，
+> 專門搭配 Android 對講機客戶端 **[RustPTT](https://github.com/sam0324sam/RustPTT)** 使用。
+> 協定與原版完全相容：一般 Mumble 客戶端照樣能連；RustPTT 連上它則能用到伺服器端 AI 降噪與 4G 省電模式。
 
-[![https://www.mumble.info](https://img.shields.io/badge/Website-https%3A%2F%2Fwww.mumble.info-blue?style=for-the-badge)](https://www.mumble.info)
+最大的差別是**把 AI 降噪從手機搬到伺服器**：每位發話者的語音在伺服器上即時經過
+[DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet)（48 kHz 神經網路降噪）處理後再轉發，
+手機端只保留輕量的防風與限幅處理，因此低階對講機更省電、不發燙，所有收聽者聽到的都是同樣乾淨的聲音。
 
-[![#mumble:matrix.org](https://img.shields.io/matrix/mumble:matrix.org?label=%23mumble:matrix.org&style=for-the-badge)](https://matrix.to/#/#mumble:matrix.org)
+---
 
-[![Codacy](https://img.shields.io/codacy/grade/262a5e20c83a40599050e22e700d8a3e?label=Codacy&style=for-the-badge)](https://app.codacy.com/manual/mumble-voip/mumble)
-[![Azure](https://img.shields.io/azure-devops/build/Mumble-VoIP/c819eb06-7b22-4ef3-bbcd-860094454eb3/1?label=Azure&style=for-the-badge)](https://dev.azure.com/Mumble-VoIP/Mumble)
-[![Cirrus CI](https://img.shields.io/cirrus/github/mumble-voip/mumble?label=Cirrus%20CI&style=for-the-badge)](https://cirrus-ci.com/github/mumble-voip/mumble)
-[![Travis CI](https://img.shields.io/travis/com/mumble-voip/mumble?label=Travis%20CI&style=for-the-badge)](https://travis-ci.com/mumble-voip/mumble)
+## 與原版 Mumble Server 的差別
 
-Mumble is an Open Source, low-latency and high-quality voice-chat program
-written on top of Qt and Opus.
+| 項目 | 原版 Mumble Server | RustPTT-Server |
+| :--- | :--- | :--- |
+| **語音處理** | 只轉發，不碰語音內容 | 每位發話者：Opus 解碼 → **DeepFilterNet3 降噪**（衰減上限 30 dB）→ 音量平衡 → 柔性限幅 → Opus 重新編碼（32 kbps VBR + FEC）再轉發。Wi-Fi 的 UDP 與 4G 的 TCP 通道（UDPTunnel）都會處理 |
+| **即時性保護** | — | 以「處理時間超過音訊長度的累積量」判斷 CPU 是否跟不上；超過 100 ms 時，該段話剩下的部分跳過降噪（仍用同一個 Opus 編碼器，聲音不中斷、不跳動），下一段話自動恢復 |
+| **多人同時處理** | — | 依發話者分配到固定的工作執行緒（預設 = CPU 核心數，2–16 個），同一人的封包保證依序處理；每個佇列最多 64 包，過載時優先丟最舊的非結尾包；頻道裡沒人聽時直接略過降噪 |
+| **冷啟動** | — | 開機預先建好 4 組 DeepFilterNet3 模型（建一組約 930 ms），第一位發話者不用等 |
+| **封包順序防護** | 照收照轉 | 重複或過期的封包直接丟棄，不送給收聽者；超過 1.5 秒沒收到封包視為新的一段話，重置降噪狀態 |
+| **每段話的狀態重置** | — | 每段話結束（收到 Opus 結尾旗標）就把降噪模型還原成全新狀態，避免上一段話的聲音殘留到下一段（見下方〈已知上游問題〉） |
+| **閒置逾時 `timeout`** | 預設 30 秒 | 預設 **300 秒**：RustPTT 在 4G 下改走 TCP 待機、每 120 秒才送一次心跳，以減少 4G 數據機被喚醒的次數 |
+| **4G 待機喚醒** | 收到 UDP Ping 不改變語音通道 | 已驗證的 UDP Ping 會把該使用者的語音通道切回 UDP，讓從 TCP 待機醒來的手機按下 PTT 就能立刻走 UDP |
+| **Docker 映像檔** | `mumblevoip/mumble-server` | `ghcr.io/sam0324sam/rustptt-server`：可直接取代官方映像檔（同樣的 `/data` 與 `MUMBLE_CONFIG_*` 環境變數），內建 UDP 健康檢查；提供 `latest`（一般 x86-64，相容無 AVX 的 CPU）與 `avx2` 兩種版本 |
 
-There are two modules in Mumble; the client (mumble) and the server (mumble-server formerly known as murmur).
-The client works on Windows, Linux, FreeBSD, OpenBSD, and macOS,
-while the server should work on anything Qt can be installed on.
+只改了 `mumble-server`；圖形客戶端、Overlay、外掛等其他原版元件都沒有改，也不在映像檔裡。
 
-The documentation of the project can be found on [the website](https://www.mumble.info/documentation/).
+---
 
-
-## Contributing
-
-We always welcome contributions to the project. If you have some code that you would like to contribute, please go ahead and create a PR. While doing so,
-please try to make sure that you follow our [commit guidelines](COMMIT_GUIDELINES.md).
-
-If you are new to the Mumble project, you may want to check out the general [introduction to the Mumble source code](docs/dev/TheMumbleSourceCode.md).
-
-### Translating
-
-Mumble supports various languages. We are always looking for qualified people to contribute translations.
-
-We are using Weblate as a translation platform. [Register on Weblate](https://hosted.weblate.org/accounts/register/), and join [our translation project](https://hosted.weblate.org/projects/mumble/).
-
-### Writing plugins
-
-Mumble supports general-purpose plugins that can provide functionality that is not implemented in the main Mumble application. You can find more
-information on how this works and how these have to be created in the [plugin documentation](docs/dev/plugins/README.md).
-
-## Building
-
-For information on how to build Mumble, check out [the dedicated documentation](docs/dev/build-instructions/README.md).
-
-Make sure to switch to the appropriate branch in this repository to get the correct build documentation. The current ``master`` branch contains
-the unstable code for a future release of Mumble. If you want to build an already released stable version of Mumble, e.g. ``1.5.735``, select the
-corresponding branch, e.g. ``1.5.x``, in the dropdown menu above. Alternatively, use the documentation in the respective release tarball.
-
-
-## Reporting issues
-
-If you want to report a bug or create a feature request, you can open a new issue (after you have checked that there is none already) on
-[GitHub](https://github.com/mumble-voip/mumble/issues/new/choose).
-
-
-## Code Signing
-
-We graciously acknowledge that this program uses free code signing provided by
-[SignPath.io](https://signpath.io?utm_source=foundation&utm_medium=github&utm_campaign=mumble), and a free code signing certificate by the
-[SignPath Foundation](https://signpath.org?utm_source=foundation&utm_medium=github&utm_campaign=mumble).
-
-## Windows
-
-### Running Mumble
-
-After installation, you should have a new Mumble folder in your
-Start Menu, from which you can start Mumble.
-
-### Running Mumble-Server
-
-Double-click the icon to start ``mumble-server``. There will be a small icon on your
-taskbar from which you can view the log.
-
-To set the superuser password, run ``mumble-server`` with the parameters `--set-su-pw <password>`.
-
-
-## MacOS
-
-### Running Mumble
-
-To install Mumble, drag the application from the downloaded
-disk image into your `/Applications` folder.
-
-### Running Mumble-Server
-
-``mumble-server`` is distributed separately from the Mumble client on MacOS.
-It is called Static OS X Server and can be downloaded from the main webpage.
-
-Once downloaded it can be run in the same way as on any other Unix-like system.
-For more information please see the "Running mumble-server" in the Linux/Unix section below.
-
-
-## Linux/Unix
-
-### Running Mumble
-
-If you have installed Mumble through your distribution package
-repository, you should be able to find Mumble in your start menu. No
-additional steps are necessary.
-
-### Running Mumble-Server
-
-``mumble-server`` should be run from the command line, so start a shell (command prompt)
-and go to wherever you installed Mumble. Run ``mumble-server`` as
+## 降噪架構
 
 ```
-mumble-server [--set-su-pw <password>] [--ini <inifile>] [--foreground] [--verbose]
-
---set-su-pw     Set a new password for the user SuperUser, which is hardcoded to
-                bypass ACLs. Keep this password safe. Until you set a password,
-                the SuperUser is disabled. If you use this option, mumble-server will
-                set the password in the database and then exit.
-
---ini           Use an inifile other than mumble-server.ini, use this to run several instances
-                of mumble-server from the same directory. Make sure each instance is using
-                a separate database.
-
---foreground    Run in the foreground, logging to standard output.
-
---verbose       More verbose logging.
+發話手機 ──Opus──▶ RustPTT-Server ──Opus──▶ 收聽手機
+                     │
+                     ├─ Opus 解碼（48 kHz）
+                     ├─ DeepFilterNet3（每 10 ms 一個處理單位）
+                     ├─ 音量平衡（只在有人聲時調整，目標約 -18 dBFS，最多放大約 +9 dB）
+                     ├─ -1 dBFS 柔性限幅
+                     └─ Opus 重新編碼（32 kbps VBR、內建 FEC、5% 掉包預估）
 ```
 
-#### Docker image
+* 程式碼：Rust 函式庫 [`rust/rustptt-denoise`](rust/rustptt-denoise)（C 介面見 [`include/rustptt_denoise.h`](rust/rustptt-denoise/include/rustptt_denoise.h)），由 `src/murmur/Server.cpp` 的 `DenoiseWorkerPool` 呼叫。
+* 編譯時以 CMake 選項 `-DRUSTPTT_SERVER_DENOISE=ON` 開啟；不開就是原版 Mumble 的行為。
+* 執行時可用 `RUSTPTT_DENOISE_ENABLED=false` 關閉，伺服器會改回原封不動轉發。
 
-Our official Docker image along with instructions on how to use it can be found at https://github.com/mumble-voip/mumble-docker
+### 為什麼用標準版 DeepFilterNet3，不用低延遲版（LL）
 
+部署用的 NAS（Intel Celeron J6412，只有 SSE4.2、沒有 AVX）單核實測的即時係數（RTF，越低越快，必須 < 1）：
 
-### Server configuration
+| 模型 | RTF | 結果 |
+| :--- | :--- | :--- |
+| DeepFilterNet3-LL | 1.30 | 比即時還慢，聲音會卡頓、拉長、亂序 |
+| **DeepFilterNet3（標準）** | **0.44** | 採用；實際每 20 ms 封包約花 10–15 ms，多約 20 ms 延遲 |
 
-You can find an up-to-date ``mumble-server`` configuration template in [this repository](auxiliary_files/mumble-server.ini).
-Further server configuration documentation can be found [on the project website](https://www.mumble.info/documentation/administration/).
+有 AVX2 的 CPU 請改用 `avx2` 版映像檔，速度會更快。
 
-### OpenGL Overlay
+### 已知上游問題
 
-The OpenGL overlay works by intercepting the call to switch buffers, and just
-before the buffer switch, we draw our nice GUI.
+DeepFilterNet 的 `DfTract::init()` 沒有清空內部的雜訊頻譜緩衝區，每呼叫一次，人聲頻段就多延遲約 50 ms。
+伺服器跑久了，新的一段話開頭會播出上一段話的尾巴（甚至好幾秒）。
+本專案改成保留一份剛建好的乾淨模型，每段話結束就複製還原（約 0.5 ms），並有回歸測試保護。
+已回報上游：[Rikorose/DeepFilterNet#719](https://github.com/Rikorose/DeepFilterNet/issues/719)。
 
-To load a game with the overlay enabled, start the game like this:
+---
+
+## 部署（Docker Compose）
+
+```yaml
+services:
+  mumble-server:
+    image: ghcr.io/sam0324sam/rustptt-server:latest   # CPU 支援 AVX2 可改用 :avx2
+    container_name: mumble-server
+    restart: unless-stopped
+    ports:
+      - "64738:64738/tcp"
+      - "64738:64738/udp"
+    environment:
+      - TZ=Asia/Taipei
+      - MUMBLE_SUPERUSER_PASSWORD=change-me     # 請改掉，或改放在 .env
+      - MUMBLE_CONFIG_TIMEOUT=300               # RustPTT 4G TCP 待機需要 >= 250
+      - RUSTPTT_DENOISE_ENABLED=true
+    volumes:
+      - ./data:/data
+```
+
+更多說明（從官方映像檔切換、4G 省電的取捨）見 [`deploy/rustptt/README.md`](deploy/rustptt/README.md)。
+
+### 環境變數
+
+| 變數 | 預設值 | 說明 |
+| :--- | :--- | :--- |
+| `RUSTPTT_DENOISE_ENABLED` | `true` | `false` / `0` / `off` 關閉降噪，改回直接轉發 |
+| `RUSTPTT_DENOISE_ATTEN_LIMIT_DB` | `30` | 最多壓低多少 dB 的噪音（0–100）；越大越乾淨，但人聲越容易被削 |
+| `RUSTPTT_DENOISE_BITRATE` | `32000` | 重新編碼的 Opus 位元率（12000–96000 bps） |
+| `RUSTPTT_DENOISE_POST_FILTER` | `0.0` | DeepFilterNet 後濾波強度（0–0.05）；0 表示關閉 |
+| `RUSTPTT_DENOISE_WORKERS` | CPU 核心數 | 降噪工作執行緒數（1–32） |
+| `MUMBLE_CONFIG_*` | — | 與官方映像檔相同：任何 `mumble_server_config.ini` 的設定都能用環境變數指定 |
+
+伺服器 log 每段話結束會印一行 `[rustptt-denoise] utterance: packets=… proc_avg=… debt_max=… bypassed=…`，
+可以用來確認 CPU 是否跟得上（`bypassed` 不是 0 代表那段話有部分跳過降噪）。
+
+---
+
+## 自行編譯
+
+推送到 `master` 時，GitHub Actions（[`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml)）會自動編譯並發布兩種映像檔到 GHCR。本機編譯：
+
 ```bash
-LD_PRELOAD=/path/to/libmumble.so.1.1 gamename
+# Docker 映像檔（需 BuildKit）
+docker build -t rustptt-server .
+docker build --build-arg RUST_TARGET_CPU=x86-64-v3 -t rustptt-server:avx2 .
+
+# 只跑降噪函式庫的測試（需要 libopus-dev 與 pkg-config）
+cargo test --release --manifest-path rust/rustptt-denoise/Cargo.toml
 ```
 
-If you have Mumble installed through the binary packages, this can be done by
-simply typing:
-```bash
-mumble-overlay gamename
-```
+不使用 Docker 時，先編出 `librustptt_denoise.so`，再照原版方式編 Mumble，並加上
+`-DRUSTPTT_SERVER_DENOISE=ON -DRUSTPTT_DENOISE_LIB=<.so 路徑>`。原版的編譯說明見 [docs/dev/build-instructions](docs/dev/build-instructions/README.md)。
 
-## Sponsors
+---
 
-[![Powered by DartNode](https://dartnode.com/branding/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
+## 上游與授權
 
-<!-- Verified on DartNode: DNOS-A23FFD68 -->
+* 上游專案：[mumble-voip/mumble](https://github.com/mumble-voip/mumble)。原版的使用說明、設定與編譯文件請參考 [Mumble 官網](https://www.mumble.info/documentation/)；問題回報請分清楚是原版還是本衍生版的功能。
+* Mumble 原始碼沿用原專案授權，詳見 [LICENSE](LICENSE)。
+* 降噪模型與函式庫：[DeepFilterNet](https://github.com/Rikorose/DeepFilterNet)（MIT / Apache-2.0），以 [tract](https://github.com/sonos/tract) 執行。

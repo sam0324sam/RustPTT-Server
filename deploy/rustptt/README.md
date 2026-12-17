@@ -1,4 +1,7 @@
-# RustPTT-Server：極致省電部署（方案 1）
+# RustPTT-Server：NAS 部署與 4G 省電設定
+
+本目錄的 [`docker-compose.yml`](docker-compose.yml) 使用 `ghcr.io/sam0324sam/rustptt-server` 映像檔（含伺服器端 DeepFilterNet3 降噪，見[專案 README](../../README.md)），
+可直接取代官方的 `mumblevoip/mumble-server`：沿用既有的 `./data` 資料夾即可保留頻道、帳號與憑證。
 
 ## 為什麼伺服器要改
 
@@ -17,16 +20,16 @@ RustPTT 用戶端在**行動網路**下改走「TCP 待機」：語音經既有 
 ## 部署步驟（NAS Docker）
 
 1. **先升級伺服器，再更新手機 App。** 反過來的話，新版 App 在舊伺服器（75 秒）上會反覆斷線重連。
-2. 在既有的 Mumble Server compose 裡把 `MUMBLE_CONFIG_TIMEOUT` 改成 `300`（或直接使用本目錄的 `docker-compose.yml`）。
-   沿用既有的 `./data` 資料夾即可保留頻道、帳號與憑證。
-3. `docker compose up -d` 重建容器。
+2. 在既有的 Mumble Server compose 裡把 `image` 換成 `ghcr.io/sam0324sam/rustptt-server:latest`（CPU 支援 AVX2 可用 `:avx2`），
+   並把 `MUMBLE_CONFIG_TIMEOUT` 改成 `300`；或直接使用本目錄的 `docker-compose.yml`。
+3. `docker compose pull && docker compose up -d` 重建容器。
 4. 確認生效：
 
    ```sh
    docker exec rustptt-server grep -i '^timeout' /data/mumble_server_config.ini
    ```
 
-   應顯示 `timeout=300`。
+   應顯示 `timeout=300`。容器 log 應出現 `[rustptt-denoise] Initialized DeepFilterNet3` 與 `model warmup OK`。
 
 > ⚠️ 若曾經透過 Ice/gRPC 對某個虛擬伺服器單獨設定過 `timeout`，資料庫裡的值會覆蓋 ini（`Server.cpp` 讀取 `getConfigurationTo(..., "timeout", ...)`）。
 > 有疑慮時用管理工具把該虛擬伺服器的 `timeout` 清掉或設為 300。
@@ -36,7 +39,7 @@ RustPTT 用戶端在**行動網路**下改走「TCP 待機」：語音經既有 
 - `src/murmur/Meta.cpp`：`iTimeout` 預設 30 → **300**（自行編譯 `mumble-server` 時即為省電預設值）。
 - `auxiliary_files/mumble-server.ini`：說明 RustPTT 預設值與下限。
 
-官方映像檔不需重新編譯，靠 `MUMBLE_CONFIG_TIMEOUT` 即可得到相同行為。
+若仍使用官方映像檔，也能靠 `MUMBLE_CONFIG_TIMEOUT=300` 得到相同的逾時行為，但沒有伺服器端降噪，RustPTT 收到的會是未降噪的聲音。
 
 ## 取捨
 
