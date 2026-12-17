@@ -12,6 +12,11 @@ crate-type = ["cdylib"]
 [dependencies]
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", default-features = false, features = ["tract", "default-model-ll"] }
 ndarray = "0.15"
+# Pin tract 0.21.4 to match Rikorose/DeepFilterNet's Cargo.lock (later 0.21.x broke ndarray/symbol_table)
+tract-core = "=0.21.4"
+tract-hir = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"
 
 [profile.release]
 opt-level = 3
