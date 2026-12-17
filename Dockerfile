@@ -32,6 +32,7 @@ COPY --from=rust-builder /src/rust/rustptt-denoise/target/release/librustptt_den
 
 RUN cmake -B build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=cmake/mumble_dependency_provider.cmake \
     -Dclient=OFF \
     -Dserver=ON \
     -Dice=OFF \
