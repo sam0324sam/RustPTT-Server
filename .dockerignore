@@ -1,9 +1,7 @@
 .git
 .github
 build
-docs
 icons
-scripts
 themes
 plugins
 src/mumble
