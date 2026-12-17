@@ -1,7 +1,12 @@
-//! Server-side 48 kHz DeepFilterNet3-LL neural speech enhancement for RustPTT-Server.
+//! Server-side 48 kHz DeepFilterNet3 neural speech enhancement for RustPTT-Server.
 //!
 //! Hooks directly into `Server::processMsg` (covering both Wi-Fi UDP and 4G TCP UDPTunnel):
-//! Opus (48 kHz) -> decode_float -> DeepFilterNet3-LL (10 ms / 480 samples) -> encode_float -> Opus.
+//! Opus (48 kHz) -> decode_float -> DeepFilterNet3 (10 ms / 480 samples) -> encode_float -> Opus.
+//!
+//! Real-time guard: if a speaker's worker accumulates more than `PROCESSING_DEBT_BYPASS_US` of
+//! processing debt (processing time beyond the audio duration, i.e. CPU starved), DeepFilterNet3
+//! is skipped for the rest of that utterance (still decoded/re-encoded through the same Opus
+//! encoder) instead of letting the stream fall behind, stretch and reorder at the receivers.
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -30,6 +35,12 @@ const MAX_POOL_SIZE: usize = 16;
 const DUPLICATE_SEQ_WINDOW: u64 = 64;
 const UTTERANCE_GAP_RESET_MS: u64 = 1_500;
 const RESULT_DROP_DUPLICATE: isize = -2;
+/// Any negative result other than -2 makes the C++ worker forward the original packet.
+const RESULT_PASSTHROUGH: isize = -1;
+/// Accumulated processing debt (worker slower than real time) that switches the rest of an
+/// utterance to DFN-less decode/encode. Network jitter cannot contribute to this debt.
+const PROCESSING_DEBT_BYPASS_US: u64 = 100_000;
+const FRAME_MS: u64 = 10;
 
 #[repr(C)]
 struct OpusDecoderRaw {
@@ -169,8 +180,27 @@ struct SpeakerDenoiseState {
     leveler: PostDenoiseLeveler,
     last_frame_number: Option<u64>,
     last_packet_at: Option<Instant>,
+    /// Earliest-seen real-time schedule anchor for this utterance: (time of frame `.1`, frame).
+    /// Diagnostics only: it includes network jitter, so it must not drive the bypass decision.
+    schedule_anchor: Option<(Instant, u64)>,
+    /// Accumulated processing debt: sum of (processing time - audio duration), floored at 0.
+    /// Only grows when this worker genuinely cannot keep up with real time.
+    debt_us: u64,
+    /// Utterance switched to DFN-less processing because the debt exceeded the budget.
+    bypass: bool,
+    stats: UtteranceStats,
     in_pcm: Vec<f32>,
     out_pcm: Vec<f32>,
+}
+
+#[derive(Default)]
+struct UtteranceStats {
+    packets: u32,
+    bypassed_packets: u32,
+    proc_sum_us: u64,
+    proc_max_us: u64,
+    debt_max_us: u64,
+    arrival_lag_max_ms: u64,
 }
 
 // SAFETY: Access to SpeakerDenoiseState is strictly serialized by its Mutex.
@@ -234,6 +264,10 @@ impl SpeakerDenoiseState {
             leveler: PostDenoiseLeveler::new(),
             last_frame_number: None,
             last_packet_at: None,
+            schedule_anchor: None,
+            debt_us: 0,
+            bypass: false,
+            stats: UtteranceStats::default(),
             in_pcm: vec![0.0f32; MAX_FRAME_SAMPLES],
             out_pcm: vec![0.0f32; MAX_FRAME_SAMPLES],
         })
@@ -242,10 +276,26 @@ impl SpeakerDenoiseState {
     /// Resets per-utterance RNN/STFT, leveler, sequence guard and Opus codec state in < 0.1 ms
     /// without rebuilding the compiled DeepFilterNet3 tract graph (~930 ms).
     fn reset_utterance(&mut self) {
+        let s = std::mem::take(&mut self.stats);
+        if s.packets > 0 {
+            eprintln!(
+                "[rustptt-denoise] utterance: packets={} proc_avg={:.2}ms proc_max={:.2}ms \
+                 debt_max={}ms bypassed={} arrival_lag_max={}ms",
+                s.packets,
+                s.proc_sum_us as f64 / 1000.0 / f64::from(s.packets),
+                s.proc_max_us as f64 / 1000.0,
+                s.debt_max_us / 1000,
+                s.bypassed_packets,
+                s.arrival_lag_max_ms,
+            );
+        }
         let _ = self.df.init();
         self.leveler.reset();
         self.last_frame_number = None;
         self.last_packet_at = None;
+        self.schedule_anchor = None;
+        self.debt_us = 0;
+        self.bypass = false;
         unsafe {
             let _ = opus_decoder_ctl(self.dec, OPUS_RESET_STATE);
             let _ = opus_encoder_ctl(self.enc, OPUS_RESET_STATE);
@@ -270,10 +320,58 @@ impl SpeakerDenoiseState {
         false
     }
 
+    /// How far behind its real-time schedule this packet is being processed. The schedule is
+    /// anchored on the earliest arrival seen in the utterance, so it measures network jitter plus
+    /// worker queueing/processing backlog.
+    fn schedule_lag(&mut self, frame_number: u64, now: Instant) -> Duration {
+        let (anchor_at, anchor_frame) = *self.schedule_anchor.get_or_insert((now, frame_number));
+        let offset_ms = frame_number.saturating_sub(anchor_frame).saturating_mul(FRAME_MS);
+        let due = anchor_at + Duration::from_millis(offset_ms);
+        if now < due {
+            // Arrived earlier than the current anchor predicts: re-anchor on this packet.
+            self.schedule_anchor = Some((now, frame_number));
+            return Duration::ZERO;
+        }
+        now - due
+    }
+
     fn process_opus(&mut self, frame_number: u64, in_opus: &[u8], out_opus: &mut [u8]) -> isize {
         if self.is_stale_or_duplicate(frame_number) {
             return RESULT_DROP_DUPLICATE;
         }
+        let started = Instant::now();
+        let lag_ms = self.schedule_lag(frame_number, started).as_millis() as u64;
+        self.stats.arrival_lag_max_ms = self.stats.arrival_lag_max_ms.max(lag_ms);
+        let result = self.decode_enhance_encode(in_opus, out_opus);
+        if let Ok((_, n_samples)) = result {
+            let proc_us = started.elapsed().as_micros() as u64;
+            let audio_us = n_samples as u64 * 1_000_000 / SAMPLE_RATE as u64;
+            self.debt_us = (self.debt_us + proc_us).saturating_sub(audio_us);
+            self.stats.packets += 1;
+            self.stats.proc_sum_us += proc_us;
+            self.stats.proc_max_us = self.stats.proc_max_us.max(proc_us);
+            self.stats.debt_max_us = self.stats.debt_max_us.max(self.debt_us);
+            if self.bypass {
+                self.stats.bypassed_packets += 1;
+            } else if self.debt_us > PROCESSING_DEBT_BYPASS_US {
+                self.bypass = true;
+                eprintln!(
+                    "[rustptt-denoise] Worker {} ms behind real time (CPU starved); skipping \
+                     DeepFilterNet3 for the rest of this utterance",
+                    self.debt_us / 1000
+                );
+            }
+        }
+        match result {
+            Ok((encoded, _)) => encoded,
+            Err(()) => RESULT_PASSTHROUGH,
+        }
+    }
+
+    /// Opus decode -> DeepFilterNet3 (skipped while `bypass`) -> leveler -> Opus encode.
+    /// Bypass keeps the same decoder/encoder so the forwarded stream never switches encoders.
+    /// Returns (encoded bytes, decoded samples).
+    fn decode_enhance_encode(&mut self, in_opus: &[u8], out_opus: &mut [u8]) -> Result<(isize, usize), ()> {
         let decoded = unsafe {
             opus_decode_float(
                 self.dec,
@@ -285,30 +383,34 @@ impl SpeakerDenoiseState {
             )
         };
         if decoded <= 0 {
-            return -1;
+            return Err(());
         }
         let n_samples = decoded as usize;
         if n_samples > MAX_FRAME_SAMPLES || n_samples % HOP_SIZE != 0 {
-            return -1;
+            return Err(());
         }
 
-        let mut offset = 0usize;
-        while offset < n_samples {
-            let Ok(noisy) =
-                ArrayView2::from_shape((1, HOP_SIZE), &self.in_pcm[offset..offset + HOP_SIZE])
-            else {
-                return -1;
-            };
-            let Ok(enh) = ArrayViewMut2::from_shape(
-                (1, HOP_SIZE),
-                &mut self.out_pcm[offset..offset + HOP_SIZE],
-            ) else {
-                return -1;
-            };
-            if self.df.process(noisy, enh).is_err() {
-                return -1;
+        if self.bypass {
+            self.out_pcm[..n_samples].copy_from_slice(&self.in_pcm[..n_samples]);
+        } else {
+            let mut offset = 0usize;
+            while offset < n_samples {
+                let Ok(noisy) =
+                    ArrayView2::from_shape((1, HOP_SIZE), &self.in_pcm[offset..offset + HOP_SIZE])
+                else {
+                    return Err(());
+                };
+                let Ok(enh) = ArrayViewMut2::from_shape(
+                    (1, HOP_SIZE),
+                    &mut self.out_pcm[offset..offset + HOP_SIZE],
+                ) else {
+                    return Err(());
+                };
+                if self.df.process(noisy, enh).is_err() {
+                    return Err(());
+                }
+                offset += HOP_SIZE;
             }
-            offset += HOP_SIZE;
         }
 
         self.leveler.process_in_place(&mut self.out_pcm[..n_samples]);
@@ -323,9 +425,9 @@ impl SpeakerDenoiseState {
             )
         };
         if encoded > 0 {
-            encoded as isize
+            Ok((encoded as isize, n_samples))
         } else {
-            -1
+            Err(())
         }
     }
 }
@@ -341,7 +443,7 @@ impl ServerDenoiseEngine {
         let cfg = DenoiseConfig::from_env();
         if cfg.enabled {
             eprintln!(
-                "[rustptt-denoise] Initialized DeepFilterNet3-LL (48kHz, atten_limit={:.1}dB, post_filter={:.3}, bitrate={}bps)",
+                "[rustptt-denoise] Initialized DeepFilterNet3 (48kHz, atten_limit={:.1}dB, post_filter={:.3}, bitrate={}bps)",
                 cfg.atten_limit_db, cfg.post_filter_beta, cfg.bitrate
             );
         } else {
@@ -461,7 +563,7 @@ pub extern "C" fn rustptt_denoise_init() -> c_int {
     match eng.prewarm_pool() {
         Ok(count) => {
             eprintln!(
-                "[rustptt-denoise] DeepFilterNet3-LL model warmup OK (prewarmed_pool={count})"
+                "[rustptt-denoise] DeepFilterNet3 model warmup OK (prewarmed_pool={count})"
             );
             1
         }

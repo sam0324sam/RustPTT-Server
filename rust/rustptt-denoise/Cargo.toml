@@ -3,14 +3,16 @@ name = "rustptt-denoise"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Server-side 48 kHz DeepFilterNet3-LL neural speech enhancement library for RustPTT-Server"
+description = "Server-side 48 kHz DeepFilterNet3 neural speech enhancement library for RustPTT-Server"
 
 [lib]
 name = "rustptt_denoise"
 crate-type = ["cdylib"]
 
 [dependencies]
-df = { package = "deep_filter", git = "https://github.com/Rikorose/DeepFilterNet", default-features = false, features = ["tract", "default-model-ll"] }
+df = { package = "deep_filter", git = "https://github.com/Rikorose/DeepFilterNet", default-features = false, features = ["tract", "default-model"] }
+# Standard DFN3, not DFN3-LL: on the deployment NAS (Celeron J6412, SSE4.2 only, no AVX) the LL
+# model measured RTF 1.30 (slower than real time) vs 0.44 for the standard model (+20 ms lookahead).
 ndarray = "0.15"
 # Pin tract 0.21.4 to match Rikorose/DeepFilterNet's Cargo.lock (later 0.21.x broke ndarray/symbol_table)
 tract-core = "=0.21.4"
