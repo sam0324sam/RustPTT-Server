@@ -33,6 +33,11 @@
 
 #include "crypto/CryptState.h"
 
+#ifdef RUSTPTT_SERVER_DENOISE
+#	include <array>
+#	include "rustptt_denoise.h"
+#endif
+
 #include "murmur/database/ACLCompat.h"
 #include "murmur/database/DBUserData.h"
 #include "murmur/database/UserProperty.h"
@@ -289,6 +294,9 @@ Server::Server(unsigned int snum, const ::mumble::db::ConnectionParameter &conne
 void Server::startThread() {
 	if (!isRunning()) {
 		log("Starting voice thread");
+#ifdef RUSTPTT_SERVER_DENOISE
+		rustptt_denoise_init();
+#endif
 		bRunning = true;
 
 		for (QSocketNotifier *qsn : qlUdpNotifier) {
@@ -1351,6 +1359,23 @@ void Server::processMsg(ServerUser *u, Mumble::Protocol::AudioData audioData, Au
 
 	ZoneNamedN(__tracy_scoped_zone2, TracyConstants::AUDIO_SENDOUT_ZONE, true);
 
+#ifdef RUSTPTT_SERVER_DENOISE
+	std::array< Mumble::Protocol::byte, 4096 > rustpttDenoisedBuf;
+	if (audioData.usedCodec == Mumble::Protocol::AudioCodec::Opus) {
+		const std::ptrdiff_t denoisedLen = rustptt_denoise_opus_packet(
+			u->uiSession,
+			audioData.payload.empty() ? nullptr : reinterpret_cast< const std::uint8_t * >(audioData.payload.data()),
+			audioData.payload.size(),
+			audioData.isLastFrame,
+			reinterpret_cast< std::uint8_t * >(rustpttDenoisedBuf.data()),
+			rustpttDenoisedBuf.size());
+		if (denoisedLen > 0) {
+			audioData.payload = std::span< const Mumble::Protocol::byte >(
+				rustpttDenoisedBuf.data(), static_cast< std::size_t >(denoisedLen));
+		}
+	}
+#endif
+
 	buffer.preprocessBuffer();
 
 	bool isFirstIteration = true;
@@ -1726,6 +1751,9 @@ void Server::connectionClosed(QAbstractSocket::SocketError err, const QString &r
 		QWriteLocker wl(&qrwlVoiceThread);
 
 		qhUsers.remove(u->uiSession);
+#ifdef RUSTPTT_SERVER_DENOISE
+		rustptt_denoise_remove_session(u->uiSession);
+#endif
 		m_pendingConnections.erase(u);
 		removeHostUser(u);
 

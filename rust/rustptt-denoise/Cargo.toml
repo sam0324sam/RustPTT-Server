@@ -1,0 +1,20 @@
+[package]
+name = "rustptt-denoise"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Server-side 48 kHz DeepFilterNet3-LL neural speech enhancement library for RustPTT-Server"
+
+[lib]
+name = "rustptt_denoise"
+crate-type = ["cdylib"]
+
+[dependencies]
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", default-features = false, features = ["tract", "default-model-ll"] }
+ndarray = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
