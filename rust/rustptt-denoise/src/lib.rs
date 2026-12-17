@@ -16,9 +16,14 @@ const MAX_FRAME_SAMPLES: usize = 5760; // 120 ms max Opus packet
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
 const OPUS_SET_COMPLEXITY_REQUEST: c_int = 4010;
-const OPUS_SET_DTX_REQUEST: c_int = 4016;
 const OPUS_SET_INBAND_FEC_REQUEST: c_int = 4012;
+const OPUS_SET_DTX_REQUEST: c_int = 4016;
+const OPUS_SET_SIGNAL_REQUEST: c_int = 4024;
+const OPUS_SIGNAL_VOICE: c_int = 3001;
+const OPUS_RESET_STATE: c_int = 4028;
 const MAX_SESSIONS: usize = 128;
+const PREWARM_POOL_SIZE: usize = 2;
+const MAX_POOL_SIZE: usize = 8;
 
 #[repr(C)]
 struct OpusDecoderRaw {
@@ -34,6 +39,7 @@ struct OpusEncoderRaw {
 extern "C" {
     fn opus_decoder_create(fs: c_int, channels: c_int, error: *mut c_int) -> *mut OpusDecoderRaw;
     fn opus_decoder_destroy(st: *mut OpusDecoderRaw);
+    fn opus_decoder_ctl(st: *mut OpusDecoderRaw, request: c_int, ...) -> c_int;
     fn opus_decode_float(
         st: *mut OpusDecoderRaw,
         data: *const u8,
@@ -138,9 +144,10 @@ impl SpeakerDenoiseState {
 
         unsafe {
             let _ = opus_encoder_ctl(enc, OPUS_SET_BITRATE_REQUEST, cfg.bitrate as c_int);
-            let _ = opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY_REQUEST, 8 as c_int);
+            let _ = opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY_REQUEST, 5 as c_int);
             let _ = opus_encoder_ctl(enc, OPUS_SET_DTX_REQUEST, 0 as c_int);
             let _ = opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC_REQUEST, 1 as c_int);
+            let _ = opus_encoder_ctl(enc, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE);
         }
 
         let df_params = DfParams::default();
@@ -163,6 +170,16 @@ impl SpeakerDenoiseState {
             in_pcm: vec![0.0f32; MAX_FRAME_SAMPLES],
             out_pcm: vec![0.0f32; MAX_FRAME_SAMPLES],
         })
+    }
+
+    /// Resets per-utterance RNN/STFT and Opus codec state in < 0.1 ms without
+    /// rebuilding the compiled DeepFilterNet3 tract graph (~930 ms).
+    fn reset_utterance(&mut self) {
+        let _ = self.df.init();
+        unsafe {
+            let _ = opus_decoder_ctl(self.dec, OPUS_RESET_STATE);
+            let _ = opus_encoder_ctl(self.enc, OPUS_RESET_STATE);
+        }
     }
 
     fn process_opus(&mut self, in_opus: &[u8], out_opus: &mut [u8]) -> Option<usize> {
@@ -219,6 +236,7 @@ impl SpeakerDenoiseState {
 struct ServerDenoiseEngine {
     cfg: DenoiseConfig,
     sessions: RwLock<HashMap<u32, Arc<Mutex<SpeakerDenoiseState>>>>,
+    idle_pool: Mutex<Vec<Arc<Mutex<SpeakerDenoiseState>>>>,
 }
 
 impl ServerDenoiseEngine {
@@ -235,7 +253,20 @@ impl ServerDenoiseEngine {
         Self {
             cfg,
             sessions: RwLock::new(HashMap::with_capacity(16)),
+            idle_pool: Mutex::new(Vec::with_capacity(MAX_POOL_SIZE)),
         }
+    }
+
+    fn prewarm_pool(&self) -> Result<usize, String> {
+        let mut pool = self
+            .idle_pool
+            .lock()
+            .map_err(|_| "idle_pool mutex poisoned".to_string())?;
+        while pool.len() < PREWARM_POOL_SIZE {
+            let state = SpeakerDenoiseState::new(self.cfg)?;
+            pool.push(Arc::new(Mutex::new(state)));
+        }
+        Ok(pool.len())
     }
 
     fn get_or_create_session(&self, session_id: u32) -> Option<Arc<Mutex<SpeakerDenoiseState>>> {
@@ -244,29 +275,76 @@ impl ServerDenoiseEngine {
                 return Some(Arc::clone(slot));
             }
         }
+        // Fast-path: grab a pre-warmed instance from the pool (0 ms cold start)
+        let pooled = self
+            .idle_pool
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop());
+
         let mut write_guard = self.sessions.write().ok()?;
         if let Some(slot) = write_guard.get(&session_id) {
+            if let Some(extra) = pooled {
+                if let Ok(mut pool) = self.idle_pool.lock() {
+                    if pool.len() < MAX_POOL_SIZE {
+                        pool.push(extra);
+                    }
+                }
+            }
             return Some(Arc::clone(slot));
         }
         if write_guard.len() >= MAX_SESSIONS {
+            if let Some(extra) = pooled {
+                if let Ok(mut pool) = self.idle_pool.lock() {
+                    if pool.len() < MAX_POOL_SIZE {
+                        pool.push(extra);
+                    }
+                }
+            }
             return None;
         }
-        match SpeakerDenoiseState::new(self.cfg) {
-            Ok(state) => {
-                let arc = Arc::new(Mutex::new(state));
-                write_guard.insert(session_id, Arc::clone(&arc));
-                Some(arc)
-            }
-            Err(err) => {
-                eprintln!("[rustptt-denoise] Failed to init session {session_id}: {err}");
-                None
+        let arc = match pooled {
+            Some(existing) => existing,
+            None => match SpeakerDenoiseState::new(self.cfg) {
+                Ok(state) => Arc::new(Mutex::new(state)),
+                Err(err) => {
+                    eprintln!("[rustptt-denoise] Failed to init session {session_id}: {err}");
+                    return None;
+                }
+            },
+        };
+        write_guard.insert(session_id, Arc::clone(&arc));
+        Some(arc)
+    }
+
+    fn reset_session_utterance(&self, session_id: u32) {
+        let slot = self
+            .sessions
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned());
+        if let Some(slot) = slot {
+            if let Ok(mut state) = slot.lock() {
+                state.reset_utterance();
             }
         }
     }
 
     fn remove_session(&self, session_id: u32) {
-        if let Ok(mut write_guard) = self.sessions.write() {
-            write_guard.remove(&session_id);
+        let removed = self
+            .sessions
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(&session_id));
+        if let Some(slot) = removed {
+            if let Ok(mut state) = slot.lock() {
+                state.reset_utterance();
+            }
+            if let Ok(mut pool) = self.idle_pool.lock() {
+                if pool.len() < MAX_POOL_SIZE {
+                    pool.push(slot);
+                }
+            }
         }
     }
 }
@@ -283,10 +361,11 @@ pub extern "C" fn rustptt_denoise_init() -> c_int {
     if !eng.cfg.enabled {
         return 0;
     }
-    // Warm up model graph verification once at boot by constructing & dropping a probe session.
-    match SpeakerDenoiseState::new(eng.cfg) {
-        Ok(_) => {
-            eprintln!("[rustptt-denoise] DeepFilterNet3-LL model warmup OK");
+    match eng.prewarm_pool() {
+        Ok(count) => {
+            eprintln!(
+                "[rustptt-denoise] DeepFilterNet3-LL model warmup OK (prewarmed_pool={count})"
+            );
             1
         }
         Err(err) => {
@@ -311,7 +390,7 @@ pub unsafe extern "C" fn rustptt_denoise_opus_packet(
     }
     if in_opus.is_null() || in_len == 0 || out_opus.is_null() || out_cap == 0 {
         if is_terminator {
-            eng.remove_session(session_id);
+            eng.reset_session_utterance(session_id);
         }
         return 0;
     }
@@ -321,18 +400,21 @@ pub unsafe extern "C" fn rustptt_denoise_opus_packet(
 
     let result = match eng.get_or_create_session(session_id) {
         Some(slot) => match slot.lock() {
-            Ok(mut state) => match state.process_opus(in_slice, out_slice) {
-                Some(n) => n as isize,
-                None => -1,
-            },
+            Ok(mut state) => {
+                let res = match state.process_opus(in_slice, out_slice) {
+                    Some(n) => n as isize,
+                    None => -1,
+                };
+                if is_terminator {
+                    state.reset_utterance();
+                }
+                res
+            }
             Err(_) => -1,
         },
         None => -1,
     };
 
-    if is_terminator {
-        eng.remove_session(session_id);
-    }
     result
 }
 
