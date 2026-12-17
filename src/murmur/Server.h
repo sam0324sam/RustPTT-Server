@@ -193,6 +193,13 @@ public:
 	Mumble::Protocol::UDPAudioEncoder< Mumble::Protocol::Role::Server > m_udpAudioEncoder;
 	Mumble::Protocol::UDPAudioEncoder< Mumble::Protocol::Role::Server > m_tcpAudioEncoder;
 
+	void sendAudioToBuffer(Mumble::Protocol::AudioData &audioData, AudioReceiverBuffer &buffer,
+						   Mumble::Protocol::UDPAudioEncoder< Mumble::Protocol::Role::Server > &encoder);
+#ifdef RUSTPTT_SERVER_DENOISE
+	class DenoiseWorkerPool;
+	std::unique_ptr< DenoiseWorkerPool > m_denoisePool;
+#endif
+
 	std::span< const Mumble::Protocol::byte >
 		handlePing(const Mumble::Protocol::UDPDecoder< Mumble::Protocol::Role::Server > &decoder,
 				   Mumble::Protocol::UDPPingEncoder< Mumble::Protocol::Role::Server > &encoder, bool expectExtended);

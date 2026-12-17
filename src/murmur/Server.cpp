@@ -34,7 +34,15 @@
 #include "crypto/CryptState.h"
 
 #ifdef RUSTPTT_SERVER_DENOISE
+#	include <algorithm>
 #	include <array>
+#	include <condition_variable>
+#	include <cstdlib>
+#	include <deque>
+#	include <memory>
+#	include <mutex>
+#	include <thread>
+#	include <vector>
 #	include "rustptt_denoise.h"
 #endif
 
@@ -94,6 +102,151 @@ QSslSocket *SslServer::nextPendingSSLConnection() {
 	return qlSockets.takeFirst();
 }
 
+
+#ifdef RUSTPTT_SERVER_DENOISE
+class Server::DenoiseWorkerPool {
+public:
+	struct ReceiverEntry {
+		unsigned int sessionId;
+		Mumble::Protocol::audio_context_t context;
+		VolumeAdjustment volumeAdjustment;
+		bool receivePositionalData;
+	};
+
+	struct Task {
+		Mumble::Protocol::AudioData audioData;
+		std::vector< Mumble::Protocol::byte > ownedPayload;
+		std::vector< ReceiverEntry > receivers;
+	};
+
+	explicit DenoiseWorkerPool(Server &server) : m_server(server) {
+		unsigned int hw = std::thread::hardware_concurrency();
+		unsigned int count = std::clamp(hw == 0 ? 2u : hw, 2u, 16u);
+		if (const char *env = std::getenv("RUSTPTT_DENOISE_WORKERS")) {
+			const int parsed = std::atoi(env);
+			if (parsed >= 1 && parsed <= 32) {
+				count = static_cast< unsigned int >(parsed);
+			}
+		}
+		m_shards.reserve(count);
+		for (unsigned int i = 0; i < count; ++i) {
+			auto shard = std::make_unique< Shard >();
+			Shard *raw = shard.get();
+			shard->worker = std::thread([this, raw]() { runShard(*raw); });
+			m_shards.push_back(std::move(shard));
+		}
+		m_server.log(QString("[rustptt-denoise] Started sharded parallel worker pool (workers=%1)").arg(count));
+	}
+
+	~DenoiseWorkerPool() {
+		for (auto &shard : m_shards) {
+			{
+				std::lock_guard< std::mutex > lk(shard->mtx);
+				shard->stopping = true;
+			}
+			shard->cv.notify_one();
+		}
+		for (auto &shard : m_shards) {
+			if (shard->worker.joinable()) {
+				shard->worker.join();
+			}
+		}
+	}
+
+	void enqueue(Task &&task) {
+		if (m_shards.empty()) {
+			return;
+		}
+		Shard &shard = *m_shards[task.audioData.senderSession % m_shards.size()];
+		{
+			std::lock_guard< std::mutex > lk(shard.mtx);
+			if (shard.stopping) {
+				return;
+			}
+			// Bounded per-shard queue: drop oldest non-terminator packet under extreme overload
+			// so latency never snowballs and the voice receive thread never blocks.
+			while (shard.queue.size() >= MAX_SHARD_QUEUE) {
+				auto it = std::find_if(shard.queue.begin(), shard.queue.end(),
+									   [](const Task &t) { return !t.audioData.isLastFrame; });
+				if (it != shard.queue.end()) {
+					shard.queue.erase(it);
+				} else {
+					shard.queue.pop_front();
+				}
+			}
+			shard.queue.push_back(std::move(task));
+		}
+		shard.cv.notify_one();
+	}
+
+private:
+	static constexpr std::size_t MAX_SHARD_QUEUE = 64;
+
+	struct Shard {
+		std::mutex mtx;
+		std::condition_variable cv;
+		std::deque< Task > queue;
+		bool stopping = false;
+		std::thread worker;
+	};
+
+	void runShard(Shard &shard) {
+		AudioReceiverBuffer localBuffer;
+		Mumble::Protocol::UDPAudioEncoder< Mumble::Protocol::Role::Server > localEncoder;
+		std::array< Mumble::Protocol::byte, 4096 > denoisedBuf;
+
+		for (;;) {
+			Task task;
+			{
+				std::unique_lock< std::mutex > lk(shard.mtx);
+				shard.cv.wait(lk, [&shard]() { return shard.stopping || !shard.queue.empty(); });
+				if (shard.stopping && shard.queue.empty()) {
+					return;
+				}
+				task = std::move(shard.queue.front());
+				shard.queue.pop_front();
+			}
+
+			task.audioData.payload =
+				std::span< const Mumble::Protocol::byte >(task.ownedPayload.data(), task.ownedPayload.size());
+
+			const std::ptrdiff_t denoisedLen = rustptt_denoise_opus_packet(
+				task.audioData.senderSession,
+				task.audioData.frameNumber,
+				task.ownedPayload.empty() ? nullptr : reinterpret_cast< const std::uint8_t * >(task.ownedPayload.data()),
+				task.ownedPayload.size(),
+				task.audioData.isLastFrame,
+				reinterpret_cast< std::uint8_t * >(denoisedBuf.data()),
+				denoisedBuf.size());
+
+			if (denoisedLen == -2) {
+				// Duplicate or stale out-of-order voice packet: drop instead of forwarding raw.
+				continue;
+			}
+			if (denoisedLen > 0) {
+				task.audioData.payload = std::span< const Mumble::Protocol::byte >(
+					denoisedBuf.data(), static_cast< std::size_t >(denoisedLen));
+			}
+
+			// Re-acquire read lock and resolve live receivers by sessionId (safe against disconnects).
+			QReadLocker rl(&m_server.qrwlVoiceThread);
+			localBuffer.clear();
+			for (const ReceiverEntry &entry : task.receivers) {
+				ServerUser *dst = m_server.qhUsers.value(entry.sessionId, nullptr);
+				if (dst && dst->sState == ServerUser::Authenticated) {
+					localBuffer.forceAddReceiver(*dst, entry.context, entry.receivePositionalData,
+												 entry.volumeAdjustment);
+				}
+			}
+			localBuffer.preprocessBuffer();
+			m_server.sendAudioToBuffer(task.audioData, localBuffer, localEncoder);
+		}
+	}
+
+	Server &m_server;
+	std::vector< std::unique_ptr< Shard > > m_shards;
+};
+#endif
 
 Server::Server(unsigned int snum, const ::mumble::db::ConnectionParameter &connectionParam, QObject *p)
 	: QThread(p), m_dbWrapper(connectionParam) {
@@ -295,7 +448,9 @@ void Server::startThread() {
 	if (!isRunning()) {
 		log("Starting voice thread");
 #ifdef RUSTPTT_SERVER_DENOISE
-		rustptt_denoise_init();
+		if (rustptt_denoise_init() == 1 && !m_denoisePool) {
+			m_denoisePool = std::make_unique< DenoiseWorkerPool >(*this);
+		}
 #endif
 		bRunning = true;
 
@@ -338,6 +493,9 @@ void Server::stopThread() {
 			qsn->setEnabled(true);
 		}
 	}
+#ifdef RUSTPTT_SERVER_DENOISE
+	m_denoisePool.reset();
+#endif
 	qtTimeout->stop();
 }
 
@@ -1363,30 +1521,51 @@ void Server::processMsg(ServerUser *u, Mumble::Protocol::AudioData audioData, Au
 
 	ZoneNamedN(__tracy_scoped_zone2, TracyConstants::AUDIO_SENDOUT_ZONE, true);
 
+	buffer.preprocessBuffer();
+
+	const auto &posReceivers = buffer.getReceivers(true);
+	const auto &regReceivers = buffer.getReceivers(false);
+	const bool hasReceivers  = !posReceivers.empty() || !regReceivers.empty();
+
 #ifdef RUSTPTT_SERVER_DENOISE
-	std::array< Mumble::Protocol::byte, 4096 > rustpttDenoisedBuf;
 	if (audioData.usedCodec == Mumble::Protocol::AudioCodec::Opus) {
-		const std::ptrdiff_t denoisedLen = rustptt_denoise_opus_packet(
-			u->uiSession,
-			audioData.frameNumber,
-			audioData.payload.empty() ? nullptr : reinterpret_cast< const std::uint8_t * >(audioData.payload.data()),
-			audioData.payload.size(),
-			audioData.isLastFrame,
-			reinterpret_cast< std::uint8_t * >(rustpttDenoisedBuf.data()),
-			rustpttDenoisedBuf.size());
-		if (denoisedLen == -2) {
-			// Duplicate or stale out-of-order voice packet: drop instead of forwarding raw.
+		if (!hasReceivers) {
+			// Skip neural denoising when nobody is listening in the channel; still reset
+			// utterance state cleanly on terminator so the next call starts fresh.
+			if (audioData.isLastFrame) {
+				rustptt_denoise_opus_packet(u->uiSession, audioData.frameNumber, nullptr, 0, true, nullptr, 0);
+			}
 			return;
 		}
-		if (denoisedLen > 0) {
-			audioData.payload = std::span< const Mumble::Protocol::byte >(
-				rustpttDenoisedBuf.data(), static_cast< std::size_t >(denoisedLen));
+		if (m_denoisePool) {
+			DenoiseWorkerPool::Task task;
+			task.audioData = audioData;
+			task.ownedPayload.assign(audioData.payload.begin(), audioData.payload.end());
+			task.audioData.payload = {};
+			task.receivers.reserve(posReceivers.size() + regReceivers.size());
+			for (const AudioReceiver &r : posReceivers) {
+				task.receivers.push_back(
+					{ r.getReceiver().uiSession, r.getContext(), r.getVolumeAdjustment(), true });
+			}
+			for (const AudioReceiver &r : regReceivers) {
+				task.receivers.push_back(
+					{ r.getReceiver().uiSession, r.getContext(), r.getVolumeAdjustment(), false });
+			}
+			m_denoisePool->enqueue(std::move(task));
+			return;
 		}
 	}
 #endif
 
-	buffer.preprocessBuffer();
+	if (!hasReceivers) {
+		return;
+	}
 
+	sendAudioToBuffer(audioData, buffer, encoder);
+}
+
+void Server::sendAudioToBuffer(Mumble::Protocol::AudioData &audioData, AudioReceiverBuffer &buffer,
+							   Mumble::Protocol::UDPAudioEncoder< Mumble::Protocol::Role::Server > &encoder) {
 	bool isFirstIteration = true;
 	QByteArray tcpCache;
 	for (bool includePositionalData : { true, false }) {

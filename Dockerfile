@@ -98,7 +98,7 @@ VOLUME ["/data"]
 EXPOSE 64738/tcp 64738/udp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD bash -c '</dev/tcp/127.0.0.1/64738' || exit 1
+    CMD bash -c 'exec 3<>/dev/udp/127.0.0.1/64738 && printf "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02" >&3 && timeout 2 head -c 24 <&3 | wc -c | grep -q "^24$"' || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["/usr/bin/mumble-server"]
