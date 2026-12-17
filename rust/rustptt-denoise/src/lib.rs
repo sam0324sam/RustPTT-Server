@@ -28,7 +28,7 @@ const MAX_SESSIONS: usize = 128;
 const PREWARM_POOL_SIZE: usize = 2;
 const MAX_POOL_SIZE: usize = 8;
 const DUPLICATE_SEQ_WINDOW: u64 = 64;
-const UTTERANCE_GAP_RESET_MS: u64 = 500;
+const UTTERANCE_GAP_RESET_MS: u64 = 1_500;
 const RESULT_DROP_DUPLICATE: isize = -2;
 
 #[repr(C)]

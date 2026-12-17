@@ -1,0 +1,12 @@
+.git
+.github
+build
+docs
+icons
+scripts
+themes
+plugins
+src/mumble
+src/tests
+rust/rustptt-denoise/target
+*.md
