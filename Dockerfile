@@ -1,5 +1,5 @@
 # Stage 1: Build Rust DeepFilterNet3-LL server denoiser (librustptt_denoise.so)
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:bookworm AS rust-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libopus-dev pkg-config ca-certificates git \
