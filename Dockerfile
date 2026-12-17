@@ -43,6 +43,7 @@ RUN cmake -B build -G Ninja \
     -Denable-mysql=OFF \
     -Denable-postgresql=OFF \
     -DWITH_BOOST=OFF \
+    -DBoost_NO_BOOST_CMAKE=ON \
     -DSOCI_TESTS=OFF \
     -DSOCI_STATIC=ON \
     -DSOCI_SHARED=OFF \
