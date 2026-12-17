@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use df::tract::{DfParams, DfTract, ReduceMask, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
@@ -15,8 +16,10 @@ const HOP_SIZE: usize = 480; // 10 ms @ 48 kHz
 const MAX_FRAME_SAMPLES: usize = 5760; // 120 ms max Opus packet
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
+const OPUS_SET_VBR_REQUEST: c_int = 4006;
 const OPUS_SET_COMPLEXITY_REQUEST: c_int = 4010;
 const OPUS_SET_INBAND_FEC_REQUEST: c_int = 4012;
+const OPUS_SET_PACKET_LOSS_PERC_REQUEST: c_int = 4014;
 const OPUS_SET_DTX_REQUEST: c_int = 4016;
 const OPUS_SET_SIGNAL_REQUEST: c_int = 4024;
 const OPUS_SIGNAL_VOICE: c_int = 3001;
@@ -24,6 +27,9 @@ const OPUS_RESET_STATE: c_int = 4028;
 const MAX_SESSIONS: usize = 128;
 const PREWARM_POOL_SIZE: usize = 2;
 const MAX_POOL_SIZE: usize = 8;
+const DUPLICATE_SEQ_WINDOW: u64 = 64;
+const UTTERANCE_GAP_RESET_MS: u64 = 500;
+const RESULT_DROP_DUPLICATE: isize = -2;
 
 #[repr(C)]
 struct OpusDecoderRaw {
@@ -83,7 +89,7 @@ impl DenoiseConfig {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .map(|v| v.clamp(0.0, 100.0))
-            .unwrap_or(60.0);
+            .unwrap_or(30.0);
         let bitrate = std::env::var("RUSTPTT_DENOISE_BITRATE")
             .ok()
             .and_then(|v| v.parse::<i32>().ok())
@@ -93,7 +99,7 @@ impl DenoiseConfig {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .map(|v| v.clamp(0.0, 0.05))
-            .unwrap_or(0.02);
+            .unwrap_or(0.0);
         Self {
             enabled,
             atten_limit_db,
@@ -103,10 +109,66 @@ impl DenoiseConfig {
     }
 }
 
+/// Single clean post-DeepFilterNet3 speech-gated RMS leveler + soft peak limiter.
+/// Runs AFTER neural noise suppression so silence/background noise is never pumped.
+struct PostDenoiseLeveler {
+    gain: f32,
+}
+
+impl PostDenoiseLeveler {
+    const SPEECH_GATE_RMS: f32 = 0.0125; // ~ -38 dBFS
+    const TARGET_RMS: f32 = 0.125; // ~ -18 dBFS
+    const MIN_GAIN: f32 = 0.5;
+    const MAX_GAIN: f32 = 2.8;
+    const ALPHA_UP: f32 = 0.04;
+    const ALPHA_DOWN: f32 = 0.15;
+    const LIMIT_KNEE: f32 = 0.88;
+
+    fn new() -> Self {
+        Self { gain: 1.0 }
+    }
+
+    fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+
+    fn process_in_place(&mut self, samples: &mut [f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        if rms > Self::SPEECH_GATE_RMS {
+            let desired = (Self::TARGET_RMS / rms).clamp(Self::MIN_GAIN, Self::MAX_GAIN);
+            let alpha = if desired < self.gain {
+                Self::ALPHA_DOWN
+            } else {
+                Self::ALPHA_UP
+            };
+            self.gain += (desired - self.gain) * alpha;
+        }
+        let g = self.gain;
+        let headroom = 1.0 - Self::LIMIT_KNEE;
+        for s in samples.iter_mut() {
+            let x = *s * g;
+            let ax = x.abs();
+            *s = if ax <= Self::LIMIT_KNEE {
+                x
+            } else {
+                let over = (ax - Self::LIMIT_KNEE) / headroom;
+                x.signum() * (Self::LIMIT_KNEE + headroom * over.tanh())
+            };
+        }
+    }
+}
+
 struct SpeakerDenoiseState {
     dec: *mut OpusDecoderRaw,
     enc: *mut OpusEncoderRaw,
     df: DfTract,
+    leveler: PostDenoiseLeveler,
+    last_frame_number: Option<u64>,
+    last_packet_at: Option<Instant>,
     in_pcm: Vec<f32>,
     out_pcm: Vec<f32>,
 }
@@ -144,9 +206,11 @@ impl SpeakerDenoiseState {
 
         unsafe {
             let _ = opus_encoder_ctl(enc, OPUS_SET_BITRATE_REQUEST, cfg.bitrate as c_int);
+            let _ = opus_encoder_ctl(enc, OPUS_SET_VBR_REQUEST, 1 as c_int);
             let _ = opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY_REQUEST, 5 as c_int);
             let _ = opus_encoder_ctl(enc, OPUS_SET_DTX_REQUEST, 0 as c_int);
             let _ = opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC_REQUEST, 1 as c_int);
+            let _ = opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5 as c_int);
             let _ = opus_encoder_ctl(enc, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE);
         }
 
@@ -167,22 +231,49 @@ impl SpeakerDenoiseState {
             dec,
             enc,
             df,
+            leveler: PostDenoiseLeveler::new(),
+            last_frame_number: None,
+            last_packet_at: None,
             in_pcm: vec![0.0f32; MAX_FRAME_SAMPLES],
             out_pcm: vec![0.0f32; MAX_FRAME_SAMPLES],
         })
     }
 
-    /// Resets per-utterance RNN/STFT and Opus codec state in < 0.1 ms without
-    /// rebuilding the compiled DeepFilterNet3 tract graph (~930 ms).
+    /// Resets per-utterance RNN/STFT, leveler, sequence guard and Opus codec state in < 0.1 ms
+    /// without rebuilding the compiled DeepFilterNet3 tract graph (~930 ms).
     fn reset_utterance(&mut self) {
         let _ = self.df.init();
+        self.leveler.reset();
+        self.last_frame_number = None;
+        self.last_packet_at = None;
         unsafe {
             let _ = opus_decoder_ctl(self.dec, OPUS_RESET_STATE);
             let _ = opus_encoder_ctl(self.enc, OPUS_RESET_STATE);
         }
     }
 
-    fn process_opus(&mut self, in_opus: &[u8], out_opus: &mut [u8]) -> Option<usize> {
+    fn is_stale_or_duplicate(&mut self, frame_number: u64) -> bool {
+        let now = Instant::now();
+        if let Some(prev_at) = self.last_packet_at {
+            if now.duration_since(prev_at) >= Duration::from_millis(UTTERANCE_GAP_RESET_MS) {
+                // Previous utterance terminator was lost; reset cleanly for the new PTT utterance.
+                self.reset_utterance();
+            }
+        }
+        if let Some(prev) = self.last_frame_number {
+            if frame_number <= prev && prev.saturating_sub(frame_number) < DUPLICATE_SEQ_WINDOW {
+                return true;
+            }
+        }
+        self.last_frame_number = Some(frame_number);
+        self.last_packet_at = Some(now);
+        false
+    }
+
+    fn process_opus(&mut self, frame_number: u64, in_opus: &[u8], out_opus: &mut [u8]) -> isize {
+        if self.is_stale_or_duplicate(frame_number) {
+            return RESULT_DROP_DUPLICATE;
+        }
         let decoded = unsafe {
             opus_decode_float(
                 self.dec,
@@ -194,27 +285,33 @@ impl SpeakerDenoiseState {
             )
         };
         if decoded <= 0 {
-            return None;
+            return -1;
         }
         let n_samples = decoded as usize;
         if n_samples > MAX_FRAME_SAMPLES || n_samples % HOP_SIZE != 0 {
-            return None;
+            return -1;
         }
 
         let mut offset = 0usize;
         while offset < n_samples {
-            let noisy = ArrayView2::from_shape((1, HOP_SIZE), &self.in_pcm[offset..offset + HOP_SIZE])
-                .ok()?;
-            let enh = ArrayViewMut2::from_shape(
+            let Ok(noisy) =
+                ArrayView2::from_shape((1, HOP_SIZE), &self.in_pcm[offset..offset + HOP_SIZE])
+            else {
+                return -1;
+            };
+            let Ok(enh) = ArrayViewMut2::from_shape(
                 (1, HOP_SIZE),
                 &mut self.out_pcm[offset..offset + HOP_SIZE],
-            )
-            .ok()?;
+            ) else {
+                return -1;
+            };
             if self.df.process(noisy, enh).is_err() {
-                return None;
+                return -1;
             }
             offset += HOP_SIZE;
         }
+
+        self.leveler.process_in_place(&mut self.out_pcm[..n_samples]);
 
         let encoded = unsafe {
             opus_encode_float(
@@ -226,9 +323,9 @@ impl SpeakerDenoiseState {
             )
         };
         if encoded > 0 {
-            Some(encoded as usize)
+            encoded as isize
         } else {
-            None
+            -1
         }
     }
 }
@@ -378,6 +475,7 @@ pub extern "C" fn rustptt_denoise_init() -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn rustptt_denoise_opus_packet(
     session_id: u32,
+    frame_number: u64,
     in_opus: *const u8,
     in_len: usize,
     is_terminator: bool,
@@ -401,10 +499,7 @@ pub unsafe extern "C" fn rustptt_denoise_opus_packet(
     let result = match eng.get_or_create_session(session_id) {
         Some(slot) => match slot.lock() {
             Ok(mut state) => {
-                let res = match state.process_opus(in_slice, out_slice) {
-                    Some(n) => n as isize,
-                    None => -1,
-                };
+                let res = state.process_opus(frame_number, in_slice, out_slice);
                 if is_terminator {
                     state.reset_utterance();
                 }

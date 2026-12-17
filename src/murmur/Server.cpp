@@ -1364,11 +1364,16 @@ void Server::processMsg(ServerUser *u, Mumble::Protocol::AudioData audioData, Au
 	if (audioData.usedCodec == Mumble::Protocol::AudioCodec::Opus) {
 		const std::ptrdiff_t denoisedLen = rustptt_denoise_opus_packet(
 			u->uiSession,
+			audioData.frameNumber,
 			audioData.payload.empty() ? nullptr : reinterpret_cast< const std::uint8_t * >(audioData.payload.data()),
 			audioData.payload.size(),
 			audioData.isLastFrame,
 			reinterpret_cast< std::uint8_t * >(rustpttDenoisedBuf.data()),
 			rustpttDenoisedBuf.size());
+		if (denoisedLen == -2) {
+			// Duplicate or stale out-of-order voice packet: drop instead of forwarding raw.
+			return;
+		}
 		if (denoisedLen > 0) {
 			audioData.payload = std::span< const Mumble::Protocol::byte >(
 				rustpttDenoisedBuf.data(), static_cast< std::size_t >(denoisedLen));

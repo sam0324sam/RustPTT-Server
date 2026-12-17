@@ -74,9 +74,9 @@ RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh && ldconfig \
     && ! ldd /usr/lib/librustptt_denoise.so | grep -q "not found"
 
 ENV RUSTPTT_DENOISE_ENABLED=true
-ENV RUSTPTT_DENOISE_ATTEN_LIMIT_DB=60
+ENV RUSTPTT_DENOISE_ATTEN_LIMIT_DB=30
 ENV RUSTPTT_DENOISE_BITRATE=32000
-ENV RUSTPTT_DENOISE_POST_FILTER=0.02
+ENV RUSTPTT_DENOISE_POST_FILTER=0.0
 
 VOLUME ["/data"]
 EXPOSE 64738/tcp 64738/udp
