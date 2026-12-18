@@ -213,7 +213,7 @@ pub struct Ingest {
     pub accepted: Vec<mp::RustpttFix>,
     /// The accepted points whose fix time is today (UTC+8), for `UPDATE`.
     pub today: Vec<mp::RustpttFix>,
-    /// Points were accepted or health was supplied.
+    /// A point entered memory (track or last fix), points were accepted or health was supplied.
     pub changed: bool,
 }
 
@@ -253,10 +253,13 @@ impl Member {
         }
     }
 
-    fn note_last_fix(&mut self, p: Pt) {
+    /// Keep `p` as the last known fix if it is at least as new; returns whether it was kept.
+    fn note_last_fix(&mut self, p: Pt) -> bool {
         if self.last_fix.is_none_or(|l| p.t >= l.t) {
             self.last_fix = Some(p);
+            return true;
         }
+        false
     }
 }
 
@@ -317,7 +320,13 @@ impl LocationStore {
         let oldest = utc8_date(now_ms - MAX_AGE_MS);
         m.day_counts.retain(|d, _| *d >= oldest);
 
+        let mut stored = false;
         for f in processed {
+            // A fix without coordinates or time would read as (0,0) / 1970 and could replace
+            // the last known position: drop it (still acked) before it touches dedup state.
+            if f.lat_e7.is_none() || f.lon_e7.is_none() || f.time_ms.is_none() {
+                continue;
+            }
             let p = Pt::from_proto(f);
             if !p.valid(now_ms) {
                 continue;
@@ -342,10 +351,11 @@ impl LocationStore {
             // seq <= last_seq with a newer time is a reinstalled device: reset to this seq.
             m.last_seq = p.seq;
             m.last_time_ms = m.last_time_ms.max(p.t);
-            m.note_last_fix(p);
+            stored |= m.note_last_fix(p);
             if utc8_date(p.t) == day {
                 m.track_insert(p);
                 out.today.push(p.to_proto());
+                stored = true;
             }
             // jsonl cap: further points of a full date stay in memory but are not written.
             let n = m.day_counts.entry(utc8_date(p.t)).or_insert(0);
@@ -357,21 +367,25 @@ impl LocationStore {
         if let Some(h) = health {
             m.health = Some(*h);
         }
-        out.changed = !out.accepted.is_empty() || health.is_some();
+        out.changed = stored || !out.accepted.is_empty() || health.is_some();
         out
     }
 
-    /// One entry per member: last health plus today's track newer than `since_ms` (only the
-    /// last known point when there are no points today). `online` maps lowercase name to session.
+    /// One entry per member: last health plus today's track newer than `since_ms`, always with
+    /// the last known fix (added in time order unless the filtered track already holds it, by
+    /// `(seq, time_ms)`). `online` maps lowercase name to session.
     pub fn members(&self, online: &HashMap<String, u32>, since_ms: i64) -> Vec<mp::RustpttMember> {
         self.members
             .iter()
             .map(|(key, m)| {
-                let track = if m.track.is_empty() {
-                    m.last_fix.iter().map(|p| p.to_proto()).collect()
-                } else {
-                    m.track.iter().filter(|p| p.t > since_ms).map(|p| p.to_proto()).collect()
-                };
+                let mut track: Vec<Pt> = m.track.iter().filter(|p| p.t > since_ms).copied().collect();
+                if let Some(l) = m.last_fix {
+                    if !track.iter().any(|p| p.seq == l.seq && p.t == l.t) {
+                        let at = track.partition_point(|q| q.t <= l.t);
+                        track.insert(at, l);
+                    }
+                }
+                let track = track.into_iter().map(Pt::to_proto).collect();
                 mp::RustpttMember {
                     name: Some(m.name.clone()),
                     session: Some(online.get(key).copied().unwrap_or(0)),
@@ -511,14 +525,14 @@ pub fn snapshot_chunks(members: Vec<mp::RustpttMember>, max_bytes: usize) -> Vec
     let mut cur: Vec<mp::RustpttMember> = Vec::new();
     let mut size = 0usize;
 
-    for m in members {
-        let mut head = m.clone();
-        head.track.clear();
+    for mut m in members {
+        let track = std::mem::take(&mut m.track);
+        let head = m;
         let head_cost = head.encoded_len() + 6;
         let mut cont = mp::RustpttMember {
-            name: m.name.clone(),
-            session: m.session,
-            last_seen_ms: m.last_seen_ms,
+            name: head.name.clone(),
+            session: head.session,
+            last_seen_ms: head.last_seen_ms,
             ..Default::default()
         };
         let cont_cost = cont.encoded_len() + 6;
@@ -528,7 +542,7 @@ pub fn snapshot_chunks(members: Vec<mp::RustpttMember>, max_bytes: usize) -> Vec
         }
         size += head_cost;
         let mut piece = head;
-        for f in m.track {
+        for f in track {
             let l = f.encoded_len();
             let cost = 1 + encoded_len_varint(l as u64) + l;
             if size + cost > budget {
@@ -735,6 +749,49 @@ mod tests {
         );
         assert_eq!(s.members(&none(), 0)[0].track.len(), 2);
         assert_eq!(s.export().members[0].day_counts.values().sum::<u32>(), 2);
+    }
+
+    #[test]
+    fn since_after_whole_track_still_sends_last_fix() {
+        let mut s = LocationStore::new();
+        s.ingest("a", &[fix(1, NOW - 2000), fix(2, NOW - 1000)], None, NOW);
+        let m = &s.members(&none(), NOW)[0];
+        assert_eq!(m.track.len(), 1);
+        assert_eq!((m.track[0].seq(), m.track[0].time_ms()), (2, NOW - 1000));
+        // Already inside the filtered track: not added twice.
+        assert_eq!(s.members(&none(), NOW - 1500)[0].track.len(), 1);
+    }
+
+    #[test]
+    fn fix_without_coords_or_time_is_dropped_but_acked() {
+        let mut s = LocationStore::new();
+        s.ingest("a", &[fix(1, NOW - 1000)], None, NOW);
+        let mut no_lat = fix(5, NOW); no_lat.lat_e7 = None;
+        let mut no_lon = fix(6, NOW); no_lon.lon_e7 = None;
+        let mut no_time = fix(7, NOW); no_time.time_ms = None;
+        let r = s.ingest("a", &[no_lat, no_lon, no_time], None, NOW + 1000);
+        assert_eq!((r.ack, r.accepted.len(), r.today.len(), r.changed), (Some(7), 0, 0, false));
+        let e = &s.export().members[0];
+        assert_eq!((e.last_seq, e.last_time_ms), (1, NOW - 1000)); // dedup state untouched
+        let l = e.last_fix.as_ref().unwrap();
+        assert_eq!((l.seq, l.lat_e7, l.lon_e7), (1, 409_600_000, 1_154_500_000));
+        // Missing seq defaults to 0 and is still accepted with real coordinates and time.
+        let mut no_seq = fix(0, NOW + 2000); no_seq.seq = None;
+        assert_eq!(s.ingest("a", &[no_seq], None, NOW + 2000).accepted.len(), 1);
+    }
+
+    #[test]
+    fn points_past_the_jsonl_cap_still_count_as_changed() {
+        let mut s = LocationStore::new();
+        for k in 0..42u64 {
+            let batch: Vec<_> = (0..50)
+                .map(|i| { let q = k * 50 + i + 1; fix(q, NOW - 20_000_000 + q as i64) })
+                .collect();
+            let r = s.ingest("a", &batch, None, NOW + 600_000 * (k as i64 / 6));
+            if k >= 40 {
+                assert_eq!((r.accepted.len(), r.today.len(), r.changed), (0, 50, true));
+            }
+        }
     }
 
     #[test]
