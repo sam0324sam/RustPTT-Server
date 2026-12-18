@@ -1,6 +1,7 @@
 //! Sockets and per-connection tasks.
 
 use crate::config::Config;
+use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
 use crate::server::{Flow, Out, Server, OUT_QUEUE};
 use crate::state::Store;
@@ -45,8 +46,13 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
     let (tcp, udp) = bind(cfg.bind).await?;
     let addr = tcp.local_addr()?;
     let udp = Arc::new(udp);
+    // An operator-given directory must already carry the marker; our own default we create.
+    let loc_dir = match &cfg.location_dir {
+        Some(dir) => LocDir::Guarded(dir.clone()),
+        None => LocDir::Owned(cfg.data_dir.join("locations")),
+    };
     #[allow(unused_mut)]
-    let mut server = Server::new(cfg, state, store, udp.clone())?;
+    let mut server = Server::new(cfg, state, store, udp.clone(), loc_dir)?;
     if server.cfg.denoise {
         #[cfg(feature = "denoise")]
         {
@@ -92,6 +98,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
             }
             udp_task.abort();
             sweep_task.abort();
+            let _ = udp_task.await;
+            let _ = sweep_task.await;
+            // Write latest.json before `join` completes; the wait blocks, so keep it off the
+            // async workers.
+            let srv = server.clone();
+            let flushed = tokio::task::spawn_blocking(move || srv.loc_writer.flush_blocking(Duration::from_secs(3))).await;
+            if !matches!(flushed, Ok(true)) && server.loc_writer.is_disk_mode() {
+                warn!("locations: latest.json not written at shutdown");
+            }
         }
     });
     Ok(RunningServer { addr, server, shutdown, join })
@@ -113,10 +128,16 @@ async fn udp_loop(server: Arc<Server>, udp: Arc<UdpSocket>, shutdown: Cancellati
 
 async fn sweep_loop(server: Arc<Server>, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // First tick fires at once: prune at startup, then hourly.
+    let mut prune = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = tick.tick() => server.sweep_timeouts(),
+            _ = tick.tick() => {
+                server.sweep_timeouts();
+                server.location_tick(loc_io::now_ms());
+            }
+            _ = prune.tick() => server.loc_writer.prune(loc_io::now_ms()),
         }
     }
 }

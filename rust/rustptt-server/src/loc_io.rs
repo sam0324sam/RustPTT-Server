@@ -50,7 +50,8 @@ const FILE_MODE: u32 = 0o600;
 /// How long dropping the writer waits for its thread to finish.
 const DROP_WAIT: Duration = Duration::from_secs(2);
 
-fn now_ms() -> i64 {
+/// Wall-clock time in UTC epoch milliseconds.
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
@@ -236,8 +237,9 @@ enum Cmd {
 pub struct LocWriter {
     tx: Option<Sender<Cmd>>,
     disk: Arc<AtomicBool>,
-    /// Disconnects (returns `Err`) when the thread has ended.
-    done: Option<Receiver<()>>,
+    /// Disconnects (returns `Err`) when the thread has ended. In a `Mutex` only so the writer
+    /// is `Sync` (a `Receiver` is not) and can live in the shared `Server`; only `stop` uses it.
+    done: Mutex<Option<Receiver<()>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -271,10 +273,10 @@ impl LocWriter {
                 worker.run(rx);
             });
         match thread {
-            Ok(h) => LocWriter { tx: Some(tx), disk, done: Some(done_rx), thread: Some(h) },
+            Ok(h) => LocWriter { tx: Some(tx), disk, done: Mutex::new(Some(done_rx)), thread: Some(h) },
             Err(e) => {
                 warn!(error = %e, "locations: memory-only, cannot start the writer thread");
-                LocWriter { tx: None, disk, done: None, thread: None }
+                LocWriter { tx: None, disk, done: Mutex::new(None), thread: None }
             }
         }
     }
@@ -325,7 +327,7 @@ impl LocWriter {
 
     fn stop(&mut self, timeout: Duration) -> bool {
         self.tx = None;
-        let ended = match self.done.take() {
+        let ended = match self.done.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
             Some(done) => matches!(done.recv_timeout(timeout), Err(RecvTimeoutError::Disconnected)),
             None => true,
         };

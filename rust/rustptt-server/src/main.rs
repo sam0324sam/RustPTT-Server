@@ -19,7 +19,8 @@ async fn main() -> anyhow::Result<()> {
     shutdown_signal().await;
     tracing::info!("shutting down");
     running.shutdown.cancel();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), running.join).await;
+    // The server task flushes latest.json (waiting up to 3 s) before it ends.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), running.join).await;
     Ok(())
 }
 

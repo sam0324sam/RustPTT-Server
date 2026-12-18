@@ -2,6 +2,8 @@
 
 use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
+use crate::loc_io::{LocDir, LocWriter};
+use crate::location::LocationStore;
 use crate::proto::{frame, mp, perm, tunnel_frame, MsgType};
 use crate::state::{ChannelRecord, PasswordHash, State, Store};
 use crate::voice;
@@ -10,8 +12,8 @@ use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +26,8 @@ const MAX_TEXT_LEN: usize = 5000;
 const MAX_NAME_LEN: usize = 100;
 /// Sent to a session replaced by a newer login with the same name (shown on the kicked device).
 const REPLACED_REASON: &str = "此名稱已在其他裝置登入";
+/// At most one location `UPDATE` per member per this interval; more are merged and sent later.
+const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 /// Outgoing queue depth per client. Control messages that do not fit disconnect the client
 /// (it is not reading); voice that does not fit is dropped.
 pub const OUT_QUEUE: usize = 1024;
@@ -98,6 +102,10 @@ pub struct UserInfo {
     pub channel: u32,
     pub self_mute: bool,
     pub self_deaf: bool,
+    /// Declared RustPTT role: 0 = stock client, 1 = radio, 2 = phone. Reporters are 1 and 2.
+    pub role: u32,
+    /// Phone subscribed to location updates (map screen open).
+    pub subscribed: bool,
 }
 
 impl UserInfo {
@@ -272,13 +280,20 @@ pub struct Server {
     store: Store,
     pub udp: Arc<UdpSocket>,
     udp_map: Mutex<HashMap<SocketAddr, Arc<Client>>>,
+    /// Everyone's latest location and today's track. Lock order: world -> locations; never
+    /// take world (or do I/O) while holding this.
+    pub locations: Arc<Mutex<LocationStore>>,
+    /// Writes locations to disk on its own thread; every call except the flush never blocks.
+    pub loc_writer: LocWriter,
+    /// Coalesces location `UPDATE`s to one per member per second. Never held with world.
+    pending_updates: Mutex<PendingUpdates>,
     /// Set once at startup when server-side denoising is built in, enabled and its model loaded.
     #[cfg(feature = "denoise")]
     pub(crate) denoise: Option<crate::denoise::DenoisePool>,
 }
 
 impl Server {
-    pub fn new(cfg: Config, mut state: State, store: Store, udp: Arc<UdpSocket>) -> anyhow::Result<Self> {
+    pub fn new(cfg: Config, mut state: State, store: Store, udp: Arc<UdpSocket>, loc_dir: LocDir) -> anyhow::Result<Self> {
         if let Some(pw) = &cfg.superuser_password {
             state.superuser = Some(PasswordHash::new(pw));
             store.save(&state)?;
@@ -289,6 +304,8 @@ impl Server {
             .iter()
             .map(|c| (c.id, Channel { parent: c.parent, name: c.name.clone(), position: c.position }))
             .collect();
+        let locations = Arc::new(Mutex::new(LocationStore::new()));
+        let loc_writer = LocWriter::spawn(loc_dir, locations.clone());
         Ok(Self {
             cfg,
             epoch: Instant::now(),
@@ -296,9 +313,21 @@ impl Server {
             store,
             udp,
             udp_map: Mutex::new(HashMap::new()),
+            locations,
+            loc_writer,
+            pending_updates: Mutex::new(PendingUpdates::default()),
             #[cfg(feature = "denoise")]
             denoise: None,
         })
+    }
+
+    /// The location store. A panic elsewhere must not stop location reports, so poison is ignored.
+    fn locations(&self) -> MutexGuard<'_, LocationStore> {
+        self.locations.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pending_updates(&self) -> MutexGuard<'_, PendingUpdates> {
+        self.pending_updates.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Drops a speaker's denoise state (disconnected or replaced session).
@@ -485,6 +514,8 @@ impl Server {
             channel: 0,
             self_mute: false,
             self_deaf: false,
+            role: m.rustptt_role(),
+            subscribed: false,
         };
         let perms = info.perms();
         if let Some(c) = w.conns.get_mut(&client.session) {
@@ -541,6 +572,12 @@ impl Server {
         match ty {
             MsgType::Ping => {
                 let Ok(m) = mp::Ping::decode(body) else { return Flow::Continue };
+                // Ordinary heartbeats (and stock clients) never touch the location store.
+                let ack = if m.rustptt_fixes.is_empty() && m.rustptt_health.is_none() {
+                    None
+                } else {
+                    self.ingest_location(client, &m)
+                };
                 let s = client.crypt.lock().unwrap().stats;
                 client.send(frame(
                     MsgType::Ping,
@@ -550,6 +587,7 @@ impl Server {
                         late: Some(s.late),
                         lost: Some(s.lost),
                         resync: Some(s.resync),
+                        rustptt_fix_ack: ack,
                         ..Default::default()
                     },
                 ));
@@ -877,5 +915,172 @@ impl Server {
                 c.cancel.cancel();
             }
         }
+    }
+
+    /// Stores the fixes and health carried by a heartbeat, queues them for disk and pushes them
+    /// to subscribed phones. Returns the ack for the Ping reply.
+    fn ingest_location(&self, client: &Arc<Client>, m: &mp::Ping) -> Option<u64> {
+        let name = self.world.lock().unwrap().user(client.session)?.name.clone();
+        let now = crate::loc_io::now_ms();
+        let (ingest, member) = {
+            let mut store = self.locations();
+            let mut ingest = store.ingest(&name, &m.rustptt_fixes, m.rustptt_health.as_ref(), now);
+            let member = if ingest.changed {
+                store.member(&name, client.session).map(|mut mm| {
+                    mm.track = std::mem::take(&mut ingest.today);
+                    mm
+                })
+            } else {
+                None
+            };
+            (ingest, member)
+        }; // locations released before anything below takes world
+        self.loc_writer.append(&name, &ingest.accepted);
+        if ingest.changed {
+            self.loc_writer.mark_dirty();
+            if let Some(member) = member {
+                self.publish(member);
+            }
+        }
+        ingest.ack
+    }
+
+    /// Connections subscribed to location updates.
+    fn subscribers(&self) -> Vec<Arc<Client>> {
+        let w = self.world.lock().unwrap();
+        w.authed().filter(|(_, u)| u.subscribed).map(|(c, _)| c.clone()).collect()
+    }
+
+    /// Pushes one member's new state to every subscribed phone, at most once a second per
+    /// member; anything sooner is merged and sent by `location_tick`. Must not be called while
+    /// holding the locations lock (it takes world).
+    pub fn publish(&self, member: mp::RustpttMember) {
+        let targets = self.subscribers();
+        if targets.is_empty() {
+            return;
+        }
+        let key = member.name().to_lowercase();
+        let now = Instant::now();
+        {
+            let mut p = self.pending_updates();
+            if let Some(pending) = p.pending.get_mut(&key) {
+                merge_update(pending, member);
+                return;
+            }
+            if p.last_sent.get(&key).is_some_and(|t| now.duration_since(*t) < UPDATE_INTERVAL) {
+                p.pending.insert(key, member);
+                return;
+            }
+            p.last_sent.insert(key, now);
+        }
+        send_update(&targets, member);
+    }
+
+    /// Once a second: roll the location day and send merged updates that are due.
+    pub fn location_tick(&self, now_ms: i64) {
+        self.locations().roll_day(now_ms);
+        let now = Instant::now();
+        let due: Vec<mp::RustpttMember> = {
+            let mut p = self.pending_updates();
+            let PendingUpdates { last_sent, pending } = &mut *p;
+            let keys: Vec<String> = pending
+                .keys()
+                .filter(|k| last_sent.get(*k).is_none_or(|t| now.duration_since(*t) >= UPDATE_INTERVAL))
+                .cloned()
+                .collect();
+            let due = keys
+                .into_iter()
+                .filter_map(|k| {
+                    let m = pending.remove(&k)?;
+                    last_sent.insert(k, now);
+                    Some(m)
+                })
+                .collect();
+            last_sent.retain(|k, t| pending.contains_key(k) || now.duration_since(*t) < UPDATE_INTERVAL);
+            due
+        };
+        if due.is_empty() {
+            return;
+        }
+        let targets = self.subscribers();
+        for m in due {
+            send_update(&targets, m);
+        }
+    }
+}
+
+/// Location `UPDATE` coalescing state, keyed by lowercase member name.
+#[derive(Default)]
+struct PendingUpdates {
+    /// When each member's last `UPDATE` went out.
+    last_sent: HashMap<String, Instant>,
+    /// Updates waiting for their member's interval to pass.
+    pending: HashMap<String, mp::RustpttMember>,
+}
+
+/// Folds a newer update into a pending one: new points appended (deduplicated by seq and
+/// time), and the newest name, session, last seen and health.
+fn merge_update(into: &mut mp::RustpttMember, newer: mp::RustpttMember) {
+    let seen: HashSet<(u64, i64)> = into.track.iter().map(|f| (f.seq(), f.time_ms())).collect();
+    into.track.extend(newer.track.into_iter().filter(|f| !seen.contains(&(f.seq(), f.time_ms()))));
+    into.track.sort_by_key(|f| f.time_ms());
+    if newer.name.is_some() {
+        into.name = newer.name;
+    }
+    if newer.session.is_some() {
+        into.session = newer.session;
+    }
+    if newer.last_seen_ms.is_some() {
+        into.last_seen_ms = newer.last_seen_ms;
+    }
+    if newer.health.is_some() {
+        into.health = newer.health;
+    }
+}
+
+fn send_update(targets: &[Arc<Client>], member: mp::RustpttMember) {
+    let f = frame(
+        MsgType::RustpttLocation,
+        &mp::RustpttLocation {
+            kind: Some(mp::rustptt_location::Kind::Update as i32),
+            members: vec![member],
+            ..Default::default()
+        },
+    );
+    for c in targets {
+        c.send(f.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fix(seq: u64, t: i64) -> mp::RustpttFix {
+        mp::RustpttFix { seq: Some(seq), time_ms: Some(t), ..Default::default() }
+    }
+
+    #[test]
+    fn merged_update_dedups_points_and_keeps_the_newest_state() {
+        let health = |b| Some(mp::RustpttHealth { battery_pct: Some(b), ..Default::default() });
+        let mut into = mp::RustpttMember {
+            name: Some("hiyoko".into()),
+            session: Some(3),
+            last_seen_ms: Some(1_000),
+            track: vec![fix(1, 100), fix(2, 200)],
+            health: health(80),
+        };
+        let newer = mp::RustpttMember {
+            name: Some("Hiyoko".into()),
+            session: Some(4),
+            last_seen_ms: Some(2_000),
+            track: vec![fix(2, 200), fix(3, 300)],
+            health: None,
+        };
+        merge_update(&mut into, newer);
+        let pts: Vec<(u64, i64)> = into.track.iter().map(|f| (f.seq(), f.time_ms())).collect();
+        assert_eq!(pts, vec![(1, 100), (2, 200), (3, 300)]);
+        assert_eq!((into.name(), into.session(), into.last_seen_ms()), ("Hiyoko", 4, 2_000));
+        assert_eq!(into.health, health(80)); // no newer health: keep the last one
     }
 }

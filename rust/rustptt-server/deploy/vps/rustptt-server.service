@@ -3,6 +3,8 @@ Description=RustPTT-Server push-to-talk voice server
 Documentation=https://github.com/sam0324sam/RustPTT-Server
 Wants=network-online.target
 After=network-online.target rustptt-firewall.service
+# Restart=always must never give up (default: stop after 5 starts in 10 s).
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

@@ -184,10 +184,21 @@ impl TestClient {
 
     /// Version + Authenticate, then collects everything up to ServerSync.
     pub async fn login(&mut self, name: &str, password: &str) -> Result<(), mp::Reject> {
+        self.login_as(name, password, 0).await
+    }
+
+    /// `login` declaring a RustPTT role (0 = stock client, 1 = radio, 2 = phone).
+    pub async fn login_as(&mut self, name: &str, password: &str, role: u32) -> Result<(), mp::Reject> {
         self.send(MsgType::Version, &mp::Version { version_v1: Some(0x010205), release: Some("test".into()), ..Default::default() }).await;
         self.send(
             MsgType::Authenticate,
-            &mp::Authenticate { username: Some(name.into()), password: Some(password.into()), opus: Some(true), ..Default::default() },
+            &mp::Authenticate {
+                username: Some(name.into()),
+                password: Some(password.into()),
+                opus: Some(true),
+                rustptt_role: (role != 0).then_some(role),
+                ..Default::default()
+            },
         )
         .await;
         loop {
