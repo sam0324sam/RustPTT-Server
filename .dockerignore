@@ -8,4 +8,3 @@ src/mumble
 src/tests
 rust/rustptt-denoise/target
 *.md
-rust/rustptt-server/target

@@ -1,14 +1,24 @@
 # syntax=docker/dockerfile:1.7
 # Pure-Rust RustPTT-Server. Build from the repository root (needs src/Mumble.proto):
 #   docker build -f rust/rustptt-server/Dockerfile -t rustptt-server-rs .
-FROM rust:1-bookworm AS build
+# Multi-arch: the build stage runs natively and cross-compiles for arm64.
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+ARG TARGETARCH
+RUN if [ "$TARGETARCH" = arm64 ]; then \
+        apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+        && rm -rf /var/lib/apt/lists/* && rustup target add aarch64-unknown-linux-gnu; \
+    fi
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 WORKDIR /src
 COPY src/Mumble.proto src/Mumble.proto
 COPY rust/rustptt-server rust/rustptt-server
 WORKDIR /src/rust/rustptt-server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/rust/rustptt-server/target \
-    cargo build --release --locked && cp target/release/rustptt-server /rustptt-server
+    --mount=type=cache,target=/src/rust/rustptt-server/target,id=rs-target-$TARGETARCH \
+    case "$TARGETARCH" in arm64) T=aarch64-unknown-linux-gnu ;; *) T=x86_64-unknown-linux-gnu ;; esac \
+    && cargo build --release --locked --target "$T" \
+    && cp "target/$T/release/rustptt-server" /rustptt-server
 
 FROM debian:bookworm-slim
 RUN useradd --system --uid 10000 --home-dir /data rustptt \

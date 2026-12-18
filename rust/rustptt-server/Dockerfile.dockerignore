@@ -1,0 +1,6 @@
+# Build context for rust/rustptt-server/Dockerfile (BuildKit picks this file over the root
+# .dockerignore): only the proto and this crate are needed.
+*
+!src/Mumble.proto
+!rust/rustptt-server
+rust/rustptt-server/target
