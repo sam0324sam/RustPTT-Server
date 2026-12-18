@@ -1,0 +1,15 @@
+[Unit]
+Description=RustPTT-Server firewall (nftables table inet rustptt)
+Wants=network-pre.target
+Before=network-pre.target rustptt-server.service
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/rustptt-server/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet rustptt
+
+[Install]
+WantedBy=multi-user.target

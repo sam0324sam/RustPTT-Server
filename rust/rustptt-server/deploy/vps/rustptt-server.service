@@ -1,0 +1,48 @@
+[Unit]
+Description=RustPTT-Server push-to-talk voice server
+Documentation=https://github.com/sam0324sam/RustPTT-Server
+Wants=network-online.target
+After=network-online.target rustptt-firewall.service
+
+[Service]
+Type=simple
+User=rustptt
+Group=rustptt
+EnvironmentFile=/etc/rustptt-server/rustptt-server.env
+ExecStart=/usr/local/bin/rustptt-server
+Restart=always
+RestartSec=2
+# Voice is latency sensitive; keep it ahead of everything else on a 1-vCPU box and away from
+# the OOM killer.
+Nice=-5
+OOMScoreAdjust=-500
+LimitNOFILE=65536
+
+# State (certificate, SuperUser hash, channels) lives in /var/lib/rustptt-server.
+StateDirectory=rustptt-server
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -6,6 +6,8 @@ on:
     paths:
       - 'rust/rustptt-server/**'
       - 'rust/rustptt-denoise/**'
+      - 'rust/build-env.Dockerfile'
+      - 'rust/cargo-linux.sh'
       - 'src/Mumble.proto'
       - '.github/workflows/rs-server.yml'
   workflow_dispatch:
@@ -33,6 +35,25 @@ jobs:
       - run: cargo clippy --all-targets --locked --features denoise -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --features denoise
+
+  vps-bundle:
+    # Docker-free bundle for mainland China VPSes (which can't pull ghcr.io): static musl
+    # binary with denoise, install.sh and systemd units. Built with the same scripts used
+    # locally, then installed twice (fresh + upgrade) into a systemd Debian 13 container
+    # limited to 512 MB / 1 CPU.
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build bundle
+        run: rust/rustptt-server/deploy/vps/package.sh
+      - name: Install into a simulated Debian 13 VPS
+        run: rust/rustptt-server/deploy/vps/test/run-vps-sim.sh --server-password ci-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustptt-server-vps-x86_64
+          path: rust/dist/*.tar.gz
+          retention-days: 90
 
   docker:
     needs: test
