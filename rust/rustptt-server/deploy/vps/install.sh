@@ -11,9 +11,15 @@
 #   --port N                TCP and UDP port (default 64738; first install only)
 #   --swap-mb N             swap file size when the machine has no swap (default 1024, 0 = none)
 #   --no-firewall           don't install the nftables firewall
+#   --data-disk ID_OR_DEV   keep the location history on a separate disk, mounted at
+#                           /var/lib/rustptt-locations: an Alibaba Cloud disk ID (d-...) or a
+#                           /dev path. A disk with a filesystem is used only if it holds the
+#                           .rustptt-locations marker; nothing is changed otherwise.
+#   --format-new-disk       allow formatting the --data-disk (ext4), only if it is blank: no
+#                           filesystem, partition table or other signature
 #
 # Re-running is an upgrade: the binary and unit files are replaced and the service restarted.
-# The env file, state and swap are kept unless an option above changes them.
+# The env file, state, swap and data disk setup are kept unless an option above changes them.
 set -euo pipefail
 
 BIN_DST=/usr/local/bin/rustptt-server
@@ -23,6 +29,10 @@ STATE_DIR=/var/lib/rustptt-server
 STATE_FILE=$STATE_DIR/rustptt-server.json
 UNIT_DIR=/etc/systemd/system
 SVC_USER=rustptt
+LOC_MNT=/var/lib/rustptt-locations
+LOC_MARKER=.rustptt-locations
+LOC_UUID_FILE=$ETC/datadisk.uuid
+LOC_DROPIN=$UNIT_DIR/rustptt-server.service.d/datadisk.conf
 
 here=$(cd "$(dirname "$0")" && pwd)
 state_src=""
@@ -30,6 +40,8 @@ server_password=""
 port=64738
 swap_mb=1024
 firewall=1
+data_disk=""
+format_new_disk=0
 
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
@@ -41,10 +53,115 @@ while [ $# -gt 0 ]; do
     --port) port=${2:?}; shift 2 ;;
     --swap-mb) swap_mb=${2:?}; shift 2 ;;
     --no-firewall) firewall=0; shift ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --data-disk) data_disk=${2:?}; shift 2 ;;
+    --format-new-disk) format_new_disk=1; shift ;;
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
+
+# --- Data disk checks. They only read (the marker check mounts read-only at a temporary
+# path) and all run before anything on this machine is changed.
+
+disk_tmp_mnt=""
+cleanup_disk_tmp_mnt() {
+  if [ -n "$disk_tmp_mnt" ]; then
+    ! mountpoint -q "$disk_tmp_mnt" || umount "$disk_tmp_mnt" || true
+    rmdir "$disk_tmp_mnt" 2>/dev/null || true
+    disk_tmp_mnt=""
+  fi
+}
+# Set once this script has stopped the server: if it then fails, voice comes back up anyway
+# (without the data disk, the server keeps locations in memory).
+svc_stopped=0
+on_exit() {
+  local rc=$?
+  cleanup_disk_tmp_mnt
+  if [ "$rc" -ne 0 ] && [ "$svc_stopped" -eq 1 ]; then
+    echo "install failed; starting rustptt-server again" >&2
+    systemctl start rustptt-server || true
+  fi
+}
+trap on_exit EXIT
+
+# Prints the block device for an Alibaba Cloud disk ID (d-...) or a /dev path.
+resolve_disk() {
+  local arg=$1 id p
+  case "$arg" in
+    d-*)
+      id=${arg#d-}
+      [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || die "bad disk ID $arg"
+      for p in "/dev/disk/by-id/virtio-$id" "/dev/disk/by-id/nvme-Alibaba_Cloud_Elastic_Block_Storage_$id"; do
+        if [ -e "$p" ]; then readlink -f "$p"; return 0; fi
+      done
+      die "disk $arg not found (no /dev/disk/by-id/virtio-$id or .../nvme-Alibaba_Cloud_Elastic_Block_Storage_$id); is it attached to this instance? Nothing was changed."
+      ;;
+    /dev/*) readlink -f "$arg" ;;
+    *) die "--data-disk wants an Alibaba Cloud disk ID (d-...) or a /dev path, not $arg" ;;
+  esac
+}
+
+# Prints nothing when DEV is blank: no filesystem, partition table or other signature.
+# Any probe error counts as "not blank".
+disk_signatures() {
+  local dev=$1 out rc=0
+  out=$(wipefs --no-act "$dev" 2>&1) || { echo "wipefs failed: $out"; return 0; }
+  [ -z "$out" ] || echo "$out"
+  out=$(blkid -p -o export "$dev" 2>&1) || rc=$?
+  case "$rc" in
+    0) echo "$out" ;;
+    2) ;;  # nothing found
+    *) echo "blkid -p failed ($rc): $out" ;;
+  esac
+}
+
+# Refuses (exits) unless DEV is a whole disk that nothing uses: not mounted, not swap, not
+# the disk / lives on, no partitions or holders. Also refuses when $LOC_MNT is in use.
+check_disk_unused() {
+  local dev=$1 kname mm root_src
+  [ -b "$dev" ] || die "$dev is not a block device. Nothing was changed."
+  kname=$(basename "$dev")
+  case "$(lsblk -dn -o TYPE "$dev")" in
+    disk|loop) ;;
+    *) die "$dev is a $(lsblk -dn -o TYPE "$dev"), not a whole disk. Nothing was changed." ;;
+  esac
+  [ "$(lsblk -dn -o RO "$dev" | tr -d ' ')" = 0 ] || die "$dev is read-only. Nothing was changed."
+  mm=$(lsblk -dn -o MAJ:MIN "$dev" | tr -d ' ')
+  if [ -n "$(findmnt -rn -S "$dev")" ] || findmnt -rn -o MAJ:MIN | grep -x "$mm" >/dev/null; then
+    die "$dev is mounted ($(findmnt -rn -o TARGET -S "$dev" | paste -sd' ' -)). Refusing to touch a disk in use; to keep using the current data disk, run install.sh without --data-disk. Nothing was changed."
+  fi
+  if swapon --noheadings --show=NAME | xargs -r -n1 readlink -f | grep -x "$dev" >/dev/null; then
+    die "$dev is used as swap. Nothing was changed."
+  fi
+  root_src=$(findmnt -n -o SOURCE /)
+  root_src=${root_src%%\[*}
+  if [ -b "$root_src" ] && lsblk -nrs -o KNAME "$root_src" | grep -x "$kname" >/dev/null; then
+    die "$dev holds the root filesystem. Nothing was changed."
+  fi
+  if [ "$(lsblk -n -o NAME "$dev" | wc -l)" -gt 1 ] || [ -n "$(ls -A "/sys/class/block/$kname/holders" 2>/dev/null)" ]; then
+    die "$dev has partitions or is in use by another device:
+$(lsblk "$dev")
+Refusing to touch it. Nothing was changed."
+  fi
+  if mountpoint -q "$LOC_MNT"; then
+    die "something is already mounted on $LOC_MNT ($(findmnt -n -o SOURCE "$LOC_MNT")); umount it first. Nothing was changed."
+  fi
+}
+
+# Refuses (exits) unless DEV holds ext4 with the marker file. Mounts it read-only (no
+# journal replay) at a temporary path to look, then unmounts it.
+check_disk_has_marker() {
+  local dev=$1 fstype ok=0
+  fstype=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
+  [ "$fstype" = ext4 ] || die "$dev is not blank and holds no ext4 filesystem ($(disk_signatures "$dev" | paste -sd' ' -)). Not a RustPTT location disk; nothing was changed."
+  disk_tmp_mnt=$(mktemp -d /run/rustptt-disk-check.XXXXXX)
+  mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" "$disk_tmp_mnt" \
+    || die "cannot mount $dev read-only to look for the $LOC_MARKER marker. Nothing was changed."
+  [ ! -s "$disk_tmp_mnt/$LOC_MARKER" ] || ok=1
+  umount "$disk_tmp_mnt"
+  cleanup_disk_tmp_mnt
+  [ "$ok" -eq 1 ] || die "$dev has an ext4 filesystem without the $LOC_MARKER marker: not a RustPTT location disk (or one set up by hand). Refusing to use it. Nothing was changed."
+}
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 command -v systemctl >/dev/null || die "systemd is required"
@@ -53,6 +170,36 @@ command -v systemctl >/dev/null || die "systemd is required"
 [ -z "$state_src" ] || [ -f "$state_src" ] || die "state file $state_src not found"
 [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "bad --port $port"
 [[ "$swap_mb" =~ ^[0-9]+$ ]] || die "bad --swap-mb $swap_mb"
+[ "$format_new_disk" -eq 0 ] || [ -n "$data_disk" ] || die "--format-new-disk needs --data-disk"
+if [ -n "$data_disk" ] || [ -f "$LOC_UUID_FILE" ]; then
+  [ -f "$here/rustptt-server-datadisk.conf" ] || die "rustptt-server-datadisk.conf not found next to install.sh"
+fi
+
+disk_dev=""
+disk_format=0
+if [ -n "$data_disk" ]; then
+  disk_dev=$(resolve_disk "$data_disk")
+  step "checking data disk $data_disk ($disk_dev)"
+  check_disk_unused "$disk_dev"
+  # mkfs.ext4, and e2fsck for the boot-time fsck; wipefs is in util-linux.
+  if ! command -v mkfs.ext4 >/dev/null || ! command -v wipefs >/dev/null; then
+    step "installing e2fsprogs"
+    apt-get update -q >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends e2fsprogs util-linux >/dev/null
+  fi
+  sigs=$(disk_signatures "$disk_dev")
+  if [ -z "$sigs" ]; then
+    [ "$format_new_disk" -eq 1 ] || die "$disk_dev is blank. To format it as the location disk, add --format-new-disk. Nothing was changed."
+    disk_format=1
+  else
+    [ "$format_new_disk" -eq 0 ] || die "--format-new-disk refused: $disk_dev is not blank:
+$sigs
+It is never formatted. To reuse a RustPTT location disk, drop --format-new-disk. Nothing was changed."
+    check_disk_has_marker "$disk_dev"
+  fi
+fi
+# --- End of the data disk checks.
+
 if [ "$firewall" -eq 1 ] && ! command -v nft >/dev/null; then
   step "installing nftables"
   apt-get update -q >/dev/null
@@ -150,9 +297,85 @@ EOF
   install -m 0644 "$here/rustptt-firewall.service" "$UNIT_DIR/rustptt-firewall.service"
 fi
 
+# --- Data disk. Order: stop the service, format (only a disk found blank above), mount, then
+# import --state below, then start.
+if [ -n "$disk_dev" ]; then
+  if [ "$disk_format" -eq 1 ]; then
+    # Once more right before mkfs, in case anything changed since the checks.
+    check_disk_unused "$disk_dev"
+    [ -z "$(disk_signatures "$disk_dev")" ] || die "$disk_dev is no longer blank; not formatting it."
+  fi
+  systemctl stop rustptt-server 2>/dev/null || true
+  svc_stopped=1
+  if [ "$disk_format" -eq 1 ]; then
+    step "formatting $disk_dev (ext4, label rustptt-loc)"
+    # No -F: mkfs.ext4 must keep its own safety checks; stdin is closed so it can't be told "y".
+    mkfs.ext4 -q -L rustptt-loc "$disk_dev" </dev/null
+    disk_tmp_mnt=$(mktemp -d /run/rustptt-disk-new.XXXXXX)
+    mount -t ext4 "$disk_dev" "$disk_tmp_mnt"
+    marker_id=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    [[ "$marker_id" =~ ^[0-9a-f]{32}$ ]] || die "could not generate the marker ID"
+    (umask 077 && printf '%s\n' "$marker_id" >"$disk_tmp_mnt/$LOC_MARKER")
+    chown "$SVC_USER:$SVC_USER" "$disk_tmp_mnt" "$disk_tmp_mnt/$LOC_MARKER"
+    chmod 0700 "$disk_tmp_mnt"
+    chmod 0600 "$disk_tmp_mnt/$LOC_MARKER"
+    sync
+    umount "$disk_tmp_mnt"
+    cleanup_disk_tmp_mnt
+  fi
+  disk_uuid=$(blkid -p -o value -s UUID "$disk_dev")
+  [[ "$disk_uuid" =~ ^[0-9A-Fa-f-]+$ ]] || die "no filesystem UUID on $disk_dev"
+  printf '%s\n' "$disk_uuid" >"$LOC_UUID_FILE"
+  chmod 0644 "$LOC_UUID_FILE"
+fi
+# Also on every later run without --data-disk: keep the fstab line, drop-in and env setting.
+if [ -f "$LOC_UUID_FILE" ]; then
+  disk_uuid=$(head -n1 "$LOC_UUID_FILE")
+  [[ "$disk_uuid" =~ ^[0-9A-Fa-f-]+$ ]] || die "bad UUID in $LOC_UUID_FILE"
+  step "data disk UUID=$disk_uuid on $LOC_MNT"
+  # The mount point on the system disk: root only, mode 0000, so nothing is ever written there
+  # while the data disk is missing. Never chmod it while the data disk is mounted on it.
+  if [ ! -e "$LOC_MNT" ]; then
+    install -d -m 0000 -o root -g root "$LOC_MNT"
+  elif ! mountpoint -q "$LOC_MNT"; then
+    chown root:root "$LOC_MNT"
+    chmod 0000 "$LOC_MNT"
+  fi
+  [ -e /etc/fstab ] || install -m 0644 /dev/null /etc/fstab
+  tmp=$(mktemp /etc/.fstab.XXXXXX)
+  rc=0
+  grep -v -E "^[[:space:]]*[^#[:space:]]+[[:space:]]+$LOC_MNT/?[[:space:]]" /etc/fstab >"$tmp" || rc=$?
+  [ "$rc" -le 1 ] || { rm -f "$tmp"; die "cannot read /etc/fstab"; }
+  printf 'UUID=%s %s ext4 defaults,nofail,x-systemd.device-timeout=5s 0 2\n' "$disk_uuid" "$LOC_MNT" >>"$tmp"
+  chmod 0644 "$tmp"
+  mv "$tmp" /etc/fstab
+  install -d -m 0755 "$(dirname "$LOC_DROPIN")"
+  install -m 0644 "$here/rustptt-server-datadisk.conf" "$LOC_DROPIN"
+  tmp=$(mktemp "$ETC/.env.XXXXXX")
+  grep -v '^RUSTPTT_LOCATION_DIR=' "$ENV_FILE" >"$tmp" || true
+  printf 'RUSTPTT_LOCATION_DIR=%s\n' "$LOC_MNT" >>"$tmp"
+  chmod 0600 "$tmp"
+  mv "$tmp" "$ENV_FILE"
+  systemctl daemon-reload
+  if [ -n "$disk_dev" ]; then
+    step "mounting $disk_dev on $LOC_MNT"
+    mount "$LOC_MNT"
+    [ "$(findmnt -n -o SOURCE "$LOC_MNT")" = "$disk_dev" ] || die "$LOC_MNT is not $disk_dev after mounting"
+    [ -s "$LOC_MNT/$LOC_MARKER" ] || { umount "$LOC_MNT"; die "$LOC_MARKER marker missing on $disk_dev"; }
+    # The rustptt user ID can differ on a new instance; give the files to this one.
+    chown "$SVC_USER:$SVC_USER" "$LOC_MNT"
+    chmod 0700 "$LOC_MNT"
+    find "$LOC_MNT" -xdev -mindepth 1 -maxdepth 1 ! -name lost+found -exec chown -R "$SVC_USER:$SVC_USER" {} +
+    chmod 0600 "$LOC_MNT/$LOC_MARKER"
+  elif ! mountpoint -q "$LOC_MNT"; then
+    echo "warning: the data disk (UUID=$disk_uuid) is not mounted; locations stay in memory until it is: mount $LOC_MNT" >&2
+  fi
+fi
+
 if [ -n "$state_src" ]; then
   step "importing state from $state_src"
   systemctl stop rustptt-server 2>/dev/null || true
+  svc_stopped=1
   [ ! -f "$STATE_FILE" ] || cp -p "$STATE_FILE" "$STATE_FILE.bak-$(date +%Y%m%d%H%M%S)"
   install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$state_src" "$STATE_FILE"
 fi

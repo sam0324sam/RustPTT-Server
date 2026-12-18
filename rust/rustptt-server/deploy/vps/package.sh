@@ -29,7 +29,7 @@ docker run --rm \
     s=/tmp/$name; mkdir \$s
     install -m 0755 /target/$target/release/rustptt-server \$s/
     install -m 0755 /deploy/install.sh \$s/
-    install -m 0644 /deploy/rustptt-server.service /deploy/rustptt-firewall.service \$s/
+    install -m 0644 /deploy/rustptt-server.service /deploy/rustptt-firewall.service /deploy/rustptt-server-datadisk.conf \$s/
     echo '$name' >\$s/VERSION
     (cd \$s && sha256sum rustptt-server >SHA256SUMS)
     tar -czf /out/$name.tar.gz --owner=0 --group=0 -C /tmp $name

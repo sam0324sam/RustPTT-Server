@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Deploys the newest rust/dist bundle with deploy.sh into a local stand-in for the VPS:
 # Debian 13 under systemd, 512 MB RAM, 1 CPU, reached over ssh like the real machine.
-# Installs twice (fresh install, then upgrade) and checks the result.
+# Installs twice (fresh install, then upgrade) and checks the result. Then runs the data disk
+# scenario: a loop device stands in for the separate location disk (formatted once, never
+# again; voice keeps working without it; the server takes it over once it is mounted again).
 #
 #   run-vps-sim.sh [--keep] [deploy.sh options...]
 #     --keep  leave the container running afterwards (RustPTT on this PC's port 64748)
@@ -12,13 +14,26 @@ here=$(cd "$(dirname "$0")" && pwd)
 deploy="$here/../deploy.sh"
 name=rustptt-vps-sim
 image=rustptt-vps-sim:local
+host=root@127.0.0.1
+# The data disk image lives inside the container; its loop device belongs to the Docker VM
+# (or the CI runner) and outlives the container unless detached.
+disk_img=/root/rustptt-datadisk.img
+mnt=/var/lib/rustptt-locations
 keep=0
 [ "${1:-}" != --keep ] || { keep=1; shift; }
 
 key_dir=$(mktemp -d)
 cleanup() {
   rm -rf "$key_dir"
-  [ "$keep" -eq 1 ] || docker rm -f "$name" >/dev/null 2>&1 || true
+  if [ "$keep" -eq 1 ]; then
+    # Lazy detach: the loop device goes away by itself once the kept container is removed.
+    MSYS_NO_PATHCONV=1 docker exec "$name" sh -c \
+      "losetup -n -O NAME -j $disk_img | xargs -r -n1 losetup -d" >/dev/null 2>&1 || true
+  else
+    MSYS_NO_PATHCONV=1 docker exec "$name" sh -c "systemctl stop rustptt-server; umount $mnt;
+      losetup -n -O NAME -j $disk_img | xargs -r -n1 losetup -d" >/dev/null 2>&1 || true
+    docker rm -f "$name" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -29,23 +44,63 @@ MSYS_NO_PATHCONV=1 docker run -d --name "$name" --hostname vps-sim \
   --memory 512m --memory-swap 512m --cpus 1 \
   -p 127.0.0.1:2222:22 -p 64748:64738/tcp -p 64748:64738/udp \
   "$image" >/dev/null
+# On a real machine systemd makes / a shared mount at boot, so a disk mounted while the server
+# runs also shows up in the server's own mount namespace (ProtectSystem=). systemd skips that
+# inside a container; do it here, long before the server is first started.
+MSYS_NO_PATHCONV=1 docker exec "$name" mount --make-rshared /
 
 ssh-keygen -q -t ed25519 -N '' -f "$key_dir/id"
 MSYS_NO_PATHCONV=1 docker exec -i "$name" sh -c 'cat >/root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys' <"$key_dir/id.pub"
 export SSH_OPTS="-o Port=2222 -o IdentityFile=$key_dir/id -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 read -r -a ssh_opts <<<"$SSH_OPTS"
-for _ in $(seq 1 30); do ssh "${ssh_opts[@]}" root@127.0.0.1 true 2>/dev/null && break; sleep 1; done
+for _ in $(seq 1 30); do ssh "${ssh_opts[@]}" "$host" true 2>/dev/null && break; sleep 1; done
+remote() { ssh "${ssh_opts[@]}" "$host" "$@"; }
 
-echo "### fresh install"
-"$deploy" "$@" root@127.0.0.1
-echo "### upgrade (same bundle again)"
-"$deploy" "$@" root@127.0.0.1
-
-echo "### checks"
-ssh "${ssh_opts[@]}" root@127.0.0.1 'bash -s' <<'EOF'
-set -u
+# Shell helpers for the check blocks run on the VPS.
+lib='set -u
 fail=0
 check() { if eval "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+# log_since CURSOR PATTERN [SECONDS]: a server log line after CURSOR matches PATTERN in time.
+log_since() {
+  for _ in $(seq 1 "${3:-10}"); do
+    journalctl -u rustptt-server -o cat --after-cursor "$1" | grep -q -- "$2" && return 0
+    sleep 1
+  done
+  return 1
+}
+# Answers a UDP ping within 30 s (same probe as install.sh).
+udp_ping() {
+  local port ok=0
+  port=$(sed -n "s/^MUMBLE_CONFIG_PORT=//p" /etc/rustptt-server/rustptt-server.env | tail -n1)
+  for _ in $(seq 1 30); do
+    if exec 3<>"/dev/udp/127.0.0.1/${port:-64738}"; then
+      printf "\0\0\0\0\0\0\0\0\0\0\0\1" >&3
+      if [ "$(timeout 1 head -c 24 <&3 | wc -c)" -eq 24 ]; then ok=1; fi
+      exec 3>&- 3<&-
+    fi
+    [ "$ok" -eq 1 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+'
+# Journal position of the server log, so later checks only see newer lines.
+cursor() { remote "journalctl -u rustptt-server -n 1 -o cat --show-cursor | sed -n 's/^-- cursor: //p'"; }
+# run_checks VAR=value...: runs the check block on stdin on the VPS with these variables.
+fail=0
+run_checks() {
+  local vars=""
+  [ $# -eq 0 ] || vars=$(printf ' %q' "$@")
+  { printf '%s\n' "$lib"; cat; echo 'exit $fail'; } | remote "env$vars bash -s" || fail=1
+}
+
+echo "### fresh install"
+"$deploy" "$@" "$host"
+echo "### upgrade (same bundle again)"
+"$deploy" "$@" "$host"
+
+echo "### checks"
+run_checks <<'EOF'
 check "service active"              "systemctl is-active --quiet rustptt-server"
 check "service enabled at boot"     "systemctl is-enabled --quiet rustptt-server"
 check "firewall table loaded"       "nft list table inet rustptt"
@@ -57,5 +112,52 @@ check "denoise loaded"              "journalctl -u rustptt-server -o cat | grep 
 echo "info server RSS: $(ps -o rss= -C rustptt-server | awk '{printf "%.0f MiB", $1/1024}')"
 echo "info memory: $(free -m | awk '/^Mem:/ {print $3 " MiB used of " $2}')"
 echo "info journal: $(journalctl -u rustptt-server -o cat | grep -E 'listening' | tail -n1)"
-exit $fail
 EOF
+
+echo "### data disk: format a new disk"
+# A loop device left behind by an aborted earlier run points at a deleted image; drop it.
+remote "losetup -n -O NAME,BACK-FILE | awk '\$2 == \"$disk_img\" && /deleted/ {print \$1}' | xargs -r -n1 losetup -d" || true
+loop=$(remote "rm -f $disk_img && truncate -s 64M $disk_img && losetup -f --show $disk_img")
+echo "info data disk: $loop"
+c=$(cursor)
+# The scenario keeps going when a step fails, so every check below reports ok or FAIL.
+"$deploy" "$@" --data-disk "$loop" --format-new-disk "$host" || echo "info deploy failed"
+run_checks c="$c" loop="$loop" mnt="$mnt" <<'EOF'
+check "data disk mounted"           "[ \"\$(findmnt -n -o SOURCE \$mnt)\" = \"\$loop\" ]"
+check "location dir in disk mode"   "log_since \"\$c\" \"locations: disk mode.*\$mnt\""
+EOF
+
+echo "### data disk: reinstall, then try to format it again"
+remote "echo sentinel >$mnt/sentinel" || true
+uuid=$(remote "blkid -p -o value -s UUID $loop") || true
+"$deploy" "$@" "$host" || echo "info deploy failed"
+rc_mounted=0
+"$deploy" "$@" --data-disk "$loop" --format-new-disk "$host" || rc_mounted=$?
+# Same request once more with the disk unmounted, so the refusal comes from the data on it.
+remote "systemctl stop rustptt-server && umount $mnt" || true
+rc_unmounted=0
+"$deploy" "$@" --data-disk "$loop" --format-new-disk "$host" || rc_unmounted=$?
+remote "mount $mnt; systemctl start rustptt-server" || true
+run_checks uuid="$uuid" loop="$loop" mnt="$mnt" rc_mounted="$rc_mounted" rc_unmounted="$rc_unmounted" <<'EOF'
+check "disk never reformatted"      "[ \"\$(blkid -p -o value -s UUID \$loop)\" = \"\$uuid\" ] && [ -f \$mnt/sentinel ] && [ \$rc_mounted -ne 0 ] && [ \$rc_unmounted -ne 0 ]"
+EOF
+
+echo "### data disk: missing at start"
+remote "systemctl stop rustptt-server; umount $mnt; losetup -d $loop" || true
+c=$(cursor)
+remote "systemctl start rustptt-server" || true
+run_checks c="$c" mnt="$mnt" <<'EOF'
+check "voice works without disk"    "udp_ping"
+check "memory-only mode when disk missing" "log_since \"\$c\" 'locations: memory-only' && [ -z \"\$(ls -A \$mnt)\" ]"
+EOF
+
+echo "### data disk: attached while running"
+remote "losetup -f --show $disk_img" || true
+c=$(cursor)
+remote "mount $mnt" || true
+run_checks c="$c" mnt="$mnt" <<'EOF'
+check "disk taken over within 35 s" "log_since \"\$c\" \"locations: disk mode.*\$mnt\" 35"
+check "sentinel survived"           "[ -f \$mnt/sentinel ]"
+EOF
+
+exit $fail
