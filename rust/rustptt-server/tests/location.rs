@@ -46,5 +46,9 @@ async fn heartbeat_fixes_are_acked_and_resends_do_not_duplicate() {
         .map(|e| std::fs::read_to_string(e.path()).unwrap().lines().count())
         .sum();
     assert_eq!(total, 2); // summed over day files, so a run near UTC+8 midnight still passes
-    assert!(dir.path().join("locations/latest.json").exists());
+    // latest.json is also written (empty) at startup, so check it holds the ingested state:
+    // only the shutdown flush can have written that within the 5 s save interval.
+    let (latest, _) = rustptt_server::loc_io::load(&dir.path().join("locations"), now).unwrap();
+    let m = latest.members.iter().find(|m| m.key == "hiyoko").expect("hiyoko in latest.json");
+    assert_eq!((m.last_seq, m.last_time_ms), (2, now));
 }
