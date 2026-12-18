@@ -1,0 +1,3 @@
+/target
+# Built as a dependency of rustptt-server, whose Cargo.lock pins the versions.
+/Cargo.lock
