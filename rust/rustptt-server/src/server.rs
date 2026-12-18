@@ -28,6 +28,8 @@ const MAX_NAME_LEN: usize = 100;
 const REPLACED_REASON: &str = "此名稱已在其他裝置登入";
 /// At most one location `UPDATE` per member per this interval; more are merged and sent later.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+/// Each `SNAPSHOT` batch encodes to at most this many bytes.
+const SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
 /// Outgoing queue depth per client. Control messages that do not fit disconnect the client
 /// (it is not reading); voice that does not fit is dropped.
 pub const OUT_QUEUE: usize = 1024;
@@ -287,6 +289,8 @@ pub struct Server {
     pub loc_writer: LocWriter,
     /// Coalesces location `UPDATE`s to one per member per second. Never held with world.
     pending_updates: Mutex<PendingUpdates>,
+    /// When the last accepted `LOCATE_NOW` went out (one server-wide cooldown).
+    last_locate_now: Mutex<Option<Instant>>,
     /// Set once at startup when server-side denoising is built in, enabled and its model loaded.
     #[cfg(feature = "denoise")]
     pub(crate) denoise: Option<crate::denoise::DenoisePool>,
@@ -316,6 +320,7 @@ impl Server {
             locations,
             loc_writer,
             pending_updates: Mutex::new(PendingUpdates::default()),
+            last_locate_now: Mutex::new(None),
             #[cfg(feature = "denoise")]
             denoise: None,
         })
@@ -371,7 +376,7 @@ impl Server {
         }
         let conn = w.conns.remove(&client.session).unwrap();
         self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, client));
-        match conn.phase {
+        let offline = match conn.phase {
             Phase::Authed(u) => {
                 info!(session = client.session, name = %u.name, "disconnected: {reason}");
                 self.forget_speaker(client.session);
@@ -379,9 +384,21 @@ impl Server {
                     MsgType::UserRemove,
                     &mp::UserRemove { session: client.session, ..Default::default() },
                 ));
+                // world -> locations is the allowed order.
+                self.locations().member(&u.name, 0)
             }
-            Phase::Probe => info!(session = client.session, peer = %client.peer, "keepalive probe closed: {reason}"),
-            Phase::Pending => debug!(session = client.session, peer = %client.peer, "connection closed: {reason}"),
+            Phase::Probe => {
+                info!(session = client.session, peer = %client.peer, "keepalive probe closed: {reason}");
+                None
+            }
+            Phase::Pending => {
+                debug!(session = client.session, peer = %client.peer, "connection closed: {reason}");
+                None
+            }
+        };
+        drop(w); // publish takes world itself
+        if let Some(member) = offline {
+            self.publish(member);
         }
     }
 
@@ -565,6 +582,12 @@ impl Server {
             },
         ));
         info!(session = client.session, name = %name, peer = %client.peer, admin = is_su, "authenticated");
+        // world -> locations is the allowed order; publish takes world itself, so release first.
+        let online = self.locations().member(&name, client.session);
+        drop(w);
+        if let Some(member) = online {
+            self.publish(member);
+        }
         Flow::Continue
     }
 
@@ -631,6 +654,10 @@ impl Server {
                     self.text_message(client, m);
                 }
             }
+            MsgType::RustpttLocation => match mp::RustpttLocation::decode(body) {
+                Ok(m) => self.location_request(client, m),
+                Err(_) => debug!(session = client.session, "undecodable RustpttLocation ignored"),
+            },
             MsgType::PermissionQuery => {
                 let Ok(m) = mp::PermissionQuery::decode(body) else { return Flow::Continue };
                 let w = self.world.lock().unwrap();
@@ -943,6 +970,74 @@ impl Server {
             }
         }
         ingest.ack
+    }
+
+    /// A phone's map request: `SUBSCRIBE`, `UNSUBSCRIBE` or `LOCATE_NOW`. Anything else, and any
+    /// of these from a connection that is not a phone (role 2), is ignored.
+    fn location_request(&self, client: &Arc<Client>, m: mp::RustpttLocation) {
+        use mp::rustptt_location::Kind;
+        let kind = m.kind.and_then(|k| Kind::try_from(k).ok()).unwrap_or(Kind::Unspecified);
+        if !matches!(kind, Kind::Subscribe | Kind::Unsubscribe | Kind::LocateNow) {
+            debug!(session = client.session, kind = m.kind, "RustpttLocation kind ignored");
+            return;
+        }
+        // Role gate, the subscription flag and who to send to, in one world scope.
+        let (online, reporters) = {
+            let mut w = self.world.lock().unwrap();
+            let Some(u) = w.user_mut(client.session) else { return };
+            if u.role != 2 {
+                debug!(session = client.session, role = u.role, ?kind, "RustpttLocation from a non-phone ignored");
+                return;
+            }
+            match kind {
+                Kind::Subscribe => {
+                    // Subscribed before the snapshot is read, so a point stored meanwhile is in
+                    // the snapshot or pushed as an UPDATE. That UPDATE can reach the phone just
+                    // before the snapshot (the snapshot is queued after the locks are released).
+                    u.subscribed = true;
+                    let online: HashMap<String, u32> =
+                        w.authed().map(|(c, u)| (u.name.to_lowercase(), c.session)).collect();
+                    (Some(online), Vec::new())
+                }
+                Kind::Unsubscribe => {
+                    u.subscribed = false;
+                    return;
+                }
+                _ => {
+                    let reporters: Vec<Arc<Client>> =
+                        w.authed().filter(|(_, u)| matches!(u.role, 1 | 2)).map(|(c, _)| c.clone()).collect();
+                    (None, reporters)
+                }
+            }
+        }; // world released
+
+        if let Some(online) = online {
+            let members = self.locations().members(&online, m.since_ms());
+            let chunks = crate::location::snapshot_chunks(members, SNAPSHOT_MAX_BYTES);
+            debug!(session = client.session, batches = chunks.len(), "location snapshot");
+            for chunk in chunks {
+                client.send(frame(MsgType::RustpttLocation, &chunk));
+            }
+            return;
+        }
+
+        {
+            let mut last = self.last_locate_now.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < self.cfg.locate_now_cooldown) {
+                debug!(session = client.session, "LOCATE_NOW inside the cooldown ignored");
+                return;
+            }
+            *last = Some(now);
+        }
+        info!(session = client.session, reporters = reporters.len(), "locate now");
+        let f = frame(
+            MsgType::RustpttLocation,
+            &mp::RustpttLocation { kind: Some(Kind::ReportNow as i32), ..Default::default() },
+        );
+        for c in &reporters {
+            c.send(f.clone());
+        }
     }
 
     /// Connections subscribed to location updates.
