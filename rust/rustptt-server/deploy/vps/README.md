@@ -92,6 +92,9 @@ tar -cf - latest.apk latest.json | ssh -i ota_key -p 22 rustptt-ota@VPS_IP updat
 
 The server notices a new APK within 30 s and logs `ota: offering <version_name> (<size> bytes)`.
 
+A VPS already has ssh open to the internet: keep its sshd key-only (`PasswordAuthentication no`)
+before you rely on this account.
+
 CI secrets: `OTA_SSH_KEY` (the private key), `OTA_TARGETS` (one `host:port` per line) and
 `OTA_KNOWN_HOSTS` (the server's host key, from `ssh-keyscan -p PORT -t ed25519 HOST`; for a
 port other than 22 each line reads `[HOST]:PORT ssh-ed25519 AAAA...`). With a secret missing,
@@ -118,22 +121,38 @@ total. On the NAS container the same command is
 Before a change goes to the VPS it is tried on a Debian 13 VM on the NAS that matches the VPS
 (1 vCPU, 512 MB), installed with the same `install.sh`:
 
+> **Do not add any router forward until steps 1 to 3 are done and verified.** The VM's sshd
+> must be key-only first, because a forwarded port 47022 is reachable from the whole internet.
+
 1. Create the VM (Debian 13, 1 vCPU, 512 MB). Network: bridged to the LAN with a fixed IP. CPU
    mode `host-passthrough` (the denoise code needs the host's instruction set; the default
    emulated CPU is too slow). Add a second virtual disk for `--data-disk` (a `/dev/vdb` path;
    add `--format-new-disk` the first time).
-2. On the router forward external TCP **47022** to VM port **22** (ssh for the OTA push) and
-   **64738 TCP and UDP** to the VM.
-3. Deploy like on a VPS, with the OTA key:
+2. Deploy over the LAN like on a VPS, with the OTA key:
 
    ```bash
    rust/rustptt-server/deploy/vps/deploy.sh --ota-key ota_key.pub --data-disk /dev/vdb --format-new-disk root@VM_IP
    ```
 
-4. Add the VM's host key to the CI secret `OTA_KNOWN_HOSTS` as `[PUBLIC_HOST]:47022 ssh-ed25519 AAAA...`
+3. Make sshd key-only, and check it before going on. Put your own key in `root`'s
+   `authorized_keys` first, and keep one session open while you test from a second one:
+
+   ```bash
+   echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/10-keyonly.conf
+   sshd -T | grep -E '^(passwordauthentication|permitrootlogin|kbdinteractiveauthentication)'
+   systemctl reload ssh
+   # from the PC: key login must work, password login must be refused
+   ssh -i ota_key rustptt-ota@VM_IP update </dev/null     # refused bundle is fine: the login works
+   ssh -o PubkeyAuthentication=no root@VM_IP true         # must fail: Permission denied
+   ```
+
+   (If your Debian image sets `PermitRootLogin yes` or `KbdInteractiveAuthentication yes`,
+   switch them to `prohibit-password` / `no` too.)
+4. Only now, on the router, forward external TCP **47022** to VM port **22** (ssh for the OTA
+   push) and **64738 TCP and UDP** to the VM.
+5. Add the VM's host key to the CI secret `OTA_KNOWN_HOSTS` as `[PUBLIC_HOST]:47022 ssh-ed25519 AAAA...`
    (take the key from `ssh-keyscan -p 22 -t ed25519 VM_IP` on the LAN, and replace the host part)
    and add `PUBLIC_HOST:47022` to `OTA_TARGETS`.
-5. Keep the VM's sshd key-only (`PasswordAuthentication no` in `/etc/ssh/sshd_config`).
 
 ## Location data disk (optional)
 

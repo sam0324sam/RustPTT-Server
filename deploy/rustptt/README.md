@@ -61,4 +61,8 @@ RustPTT 用戶端在**行動網路**下改走「TCP 待機」：語音經既有 
 
 ## APK 更新與日誌（OTA / logs）
 
-OTA 推送與遠端日誌由 Rust 伺服器負責，這個 Docker（C++ murmur）部署不支援。設定方式（受限 SSH 帳號、`--ota-key`、NAS 暫存 VM）見 `rust/rustptt-server/deploy/vps/README.md`。Rust 伺服器的容器內要日誌：`docker exec rustptt-rs rustptt-server request-log <名稱>`。
+OTA 推送與遠端日誌由 Rust 伺服器負責，這個 Docker（C++ murmur）部署不支援。
+
+- NAS 的暫存測試環境已改為一台 Debian VM（用同一份 `install.sh` 安裝），設定方式見 `rust/rustptt-server/deploy/vps/README.md` 的「NAS staging VM」。
+- 若 Rust 伺服器仍以容器執行，只能掛載一個 ota 目錄並設定 `RUSTPTT_OTA_DIR` 指向它；容器沒有 SSH 推送（檔案要自行放進該目錄，格式見 vps README）。
+- 容器內要日誌：`docker exec rustptt-rs rustptt-server request-log <名稱>`。
