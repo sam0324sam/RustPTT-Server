@@ -204,7 +204,7 @@ async fn only_phones_may_subscribe_or_locate() {
 async fn locate_now_reaches_reporters_once_per_cooldown() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
-    cfg.locate_now_cooldown = Duration::from_millis(500);
+    cfg.locate_now_cooldown = Duration::from_secs(2);
     let srv = start(cfg).await;
     let mut radio = connect_tls(srv.addr, &Identity::new()).await;
     radio.login_as("Hiyoko", "", 1).await.unwrap(); // never sends a fix
@@ -217,17 +217,36 @@ async fn locate_now_reaches_reporters_once_per_cooldown() {
     let r = next_loc(&mut radio).await;
     assert_eq!((r.kind(), r.members.len()), (Kind::ReportNow, 0));
     assert_eq!(next_loc(&mut phone).await.kind(), Kind::ReportNow);
-    stock.expect_none(MsgType::RustpttLocation, QUIET).await;
-
+    // Sent before any quiet wait, so it lands well inside the cooldown even on a slow runner.
     phone.send(MsgType::RustpttLocation, &loc(Kind::LocateNow)).await; // inside the cooldown
+    stock.expect_none(MsgType::RustpttLocation, QUIET).await;
     radio.expect_none(MsgType::RustpttLocation, QUIET).await;
     phone.expect_none(MsgType::RustpttLocation, QUIET).await;
 
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
     phone.send(MsgType::RustpttLocation, &loc(Kind::LocateNow)).await;
     assert_eq!(next_loc(&mut radio).await.kind(), Kind::ReportNow);
     assert_eq!(next_loc(&mut phone).await.kind(), Kind::ReportNow);
     stock.expect_none(MsgType::RustpttLocation, QUIET).await;
+}
+
+#[tokio::test]
+async fn unsubscribe_stops_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut radio = connect_tls(srv.addr, &Identity::new()).await;
+    radio.login_as("Hiyoko", "", 1).await.unwrap();
+    let now = now_ms();
+    report(&mut radio, 1, vec![fix(1, now - 5_000)]).await;
+    let mut phone = connect_tls(srv.addr, &Identity::new()).await;
+    phone.login_as("Phone", "", 2).await.unwrap();
+    let snap = subscribe(&mut phone, None).await;
+    assert_eq!(snap[0].members[0].track[0].seq(), 1);
+
+    phone.send(MsgType::RustpttLocation, &loc(Kind::Unsubscribe)).await;
+    assert!(alive(&mut phone).await); // the UNSUBSCRIBE was handled before the next report
+    assert_eq!(report(&mut radio, 2, vec![fix(2, now)]).await, Some(2));
+    phone.expect_none(MsgType::RustpttLocation, Duration::from_millis(500)).await;
 }
 
 #[tokio::test]
