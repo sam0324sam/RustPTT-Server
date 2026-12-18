@@ -25,6 +25,7 @@ aes = "0.8"
 anyhow = "1"
 bytes = "1"
 hex = "0.4"
+mimalloc = { version = "0.1", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 prost = "0.13"
 rand = "0.8"
