@@ -137,3 +137,53 @@ async fn stock_client_gets_no_request() {
     c.expect_none(MsgType::RustpttLog, Duration::from_millis(1500)).await;
     assert!(path.exists());
 }
+
+#[tokio::test]
+async fn total_cap_prunes_then_refuses_with_storage_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.log_max_total = 1000;
+    let srv = start(cfg).await;
+    // Rotating names dodges the per-name limit; the total cap still holds.
+    for i in 0..4 {
+        let mut c = client(&srv, &format!("n{i}"), 1).await;
+        upload(&mut c, "x", vec![1u8; 300], None).await;
+        let ack: mp::RustpttLog = c.expect_msg(MsgType::RustpttLog).await;
+        assert_eq!(ack.error, None, "upload {i}");
+    }
+    // 1200 > 1000: the fifth upload forced a prune of the oldest instead of growing the disk.
+    let mut c = client(&srv, "n4", 1).await;
+    upload(&mut c, "x", vec![1u8; 300], None).await;
+    let ack: mp::RustpttLog = c.expect_msg(MsgType::RustpttLog).await;
+    assert_eq!(ack.error, None);
+    let bytes: u64 = files(&dir.path().join("logs")).iter().map(|p| std::fs::metadata(p).unwrap().len()).sum();
+    assert!(bytes <= 1000, "{bytes}");
+    // A restart over what is already stored, with a cap the upload cannot fit under at all.
+    let mut cfg = test_config(dir.path());
+    cfg.log_max_total = 50;
+    let srv2 = start(cfg).await;
+    let mut c = client(&srv2, "big", 1).await;
+    upload(&mut c, "x", vec![1u8; 100], None).await;
+    let ack: mp::RustpttLog = c.expect_msg(MsgType::RustpttLog).await;
+    assert_eq!(ack.error.as_deref(), Some("storage full"));
+}
+
+#[tokio::test]
+async fn global_hourly_cap_refuses_across_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut c = client(&srv, "Rotator", 1).await;
+    for i in 0..logs::MAX_UPLOADS_PER_HOUR_TOTAL {
+        // Fresh name every 12 uploads; names are client-chosen.
+        if i % 12 == 0 {
+            c = client(&srv, &format!("name{i}"), 1).await;
+        }
+        upload(&mut c, "x", vec![1u8; 10], None).await;
+        let ack: mp::RustpttLog = c.expect_msg(MsgType::RustpttLog).await;
+        assert_eq!(ack.error, None, "upload {i}");
+    }
+    let mut c = client(&srv, "latecomer", 1).await;
+    upload(&mut c, "x", vec![1u8; 10], None).await;
+    let ack: mp::RustpttLog = c.expect_msg(MsgType::RustpttLog).await;
+    assert_eq!(ack.error.as_deref(), Some("rate limited"));
+}

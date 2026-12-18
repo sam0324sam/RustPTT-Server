@@ -55,6 +55,9 @@ rm -f "$tmp/bundle.tar"
 
 json=$tmp/x/latest.json
 apk=$tmp/x/latest.apk
+# Sizes first: jq and sha256sum only ever see a small json and an apk within the limit.
+[ "$(stat -c %s "$json")" -le $((64 * 1024)) ] || fail "latest.json is over 64 KiB"
+[ "$(stat -c %s "$apk")" -le "$max" ] || fail "latest.apk is over 128 MiB"
 jq -e '
   type == "object"
   and (.version_code | type == "number" and . == floor and . >= 1 and . <= 4294967295)

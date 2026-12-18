@@ -65,6 +65,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
         #[cfg(not(feature = "denoise"))]
         info!("built without the denoise feature: relaying voice unprocessed");
     }
+    {
+        let dir = server.cfg.data_dir.clone();
+        let total = tokio::task::spawn_blocking(move || crate::logs::scan_total(&dir)).await?;
+        server.log_total.store(total, std::sync::atomic::Ordering::Release);
+    }
     let server = Arc::new(server);
     let shutdown = CancellationToken::new();
     info!(

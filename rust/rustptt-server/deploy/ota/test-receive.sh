@@ -87,6 +87,15 @@ newdir; mkbundle $base/b 6; rm $base/b/latest.json; ln $base/b/latest.apk $base/
 newdir
 head -c $((128*1024*1024 + 1024)) /dev/zero | run; rc=$?; expect_refused refused-oversize
 
+# --- refused-big-json: a well-formed latest.json over 64 KiB is refused before jq reads it
+newdir; mkbundle $base/b 7; head -c 70000 /dev/zero | tr "\\0" " " >>$base/b/latest.json
+(cd $base/b && tar -cf - latest.apk latest.json) | run; rc=$?
+grep -q "over 64 KiB" $base/err && expect_refused refused-big-json || bad "refused-big-json (rc=$rc: $(cat $base/err))"
+# --- a latest.json of exactly 64 KiB is still accepted
+newdir; mkbundle $base/b 7; head -c $((65536 - $(stat -c %s $base/b/latest.json))) /dev/zero | tr "\\0" " " >>$base/b/latest.json
+(cd $base/b && tar -cf - latest.apk latest.json) | run; rc=$?
+if [ $rc -eq 0 ] && grep -q "\"version_code\":7," $base/ota/latest.json; then ok accepts-64KiB-json; else bad "accepts-64KiB-json (rc=$rc: $(cat $base/err))"; fi
+
 # --- refused-not-tar
 newdir; echo "hello" | run; rc=$?; expect_refused refused-not-tar
 

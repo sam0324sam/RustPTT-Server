@@ -8,12 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{debug, info, warn};
 
 /// Largest accepted `data` of one upload.
 pub const MAX_UPLOAD: usize = 900 * 1024;
 /// Uploads accepted per person per hour.
 pub const MAX_UPLOADS_PER_HOUR: u32 = 12;
+/// Uploads accepted per hour across all names (names are client-chosen, so this bounds a rotator).
+pub const MAX_UPLOADS_PER_HOUR_TOTAL: u32 = 120;
 /// Logs older than this are deleted.
 pub const RETENTION_DAYS: i64 = 14;
 /// Total size cap of the logs directory; the oldest files go first.
@@ -121,8 +124,8 @@ async fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Deletes date directories older than 14 days, then the oldest files until the total is at
-/// most `max_total` bytes. Empty directories are removed.
-pub async fn prune_logs(data_dir: &Path, now_ms: i64, max_total: u64) {
+/// most `max_total` bytes. Empty directories are removed. Returns the bytes left.
+pub async fn prune_logs(data_dir: &Path, now_ms: i64, max_total: u64) -> u64 {
     let root = data_dir.join("logs");
     let cutoff = utc8_date(now_ms - RETENTION_DAYS * DAY_MS);
     let mut files: Vec<LogFile> = Vec::new();
@@ -167,6 +170,51 @@ pub async fn prune_logs(data_dir: &Path, now_ms: i64, max_total: u64) {
     for d in date_dirs.iter().chain(name_dirs.iter()) {
         let _ = tokio::fs::remove_dir(d).await;
     }
+    total
+}
+
+/// Books `n` more bytes against `total` (the running size of the logs). Over `cap`, prunes
+/// right away (`pruning` keeps it to one at a time) and refuses (false) when it still would
+/// not fit.
+pub async fn reserve(data_dir: &Path, total: &AtomicU64, pruning: &AtomicBool, cap: u64, n: u64, now_ms: i64) -> bool {
+    let book = || {
+        let mut cur = total.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(n).filter(|&s| s <= cap) else { return false };
+            match total.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) => cur = now,
+            }
+        }
+    };
+    if book() {
+        return true;
+    }
+    while pruning.swap(true, Ordering::AcqRel) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let left = prune_logs(data_dir, now_ms, cap.saturating_sub(n)).await;
+    total.store(left, Ordering::Release);
+    pruning.store(false, Ordering::Release);
+    book()
+}
+
+/// Bytes stored under `<data_dir>/logs` (blocking; call it off the async workers).
+pub fn scan_total(data_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![data_dir.join("logs")];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() {
+                stack.push(e.path());
+            } else if md.is_file() {
+                total += md.len();
+            }
+        }
+    }
+    total
 }
 
 /// A queued request for one person's log, as stored in `requests/log-<request_id>.json`.
@@ -259,13 +307,27 @@ pub async fn pending_requests(data_dir: &Path, now_ms: i64) -> Vec<Request> {
 
 /// Uploads per lowercase name in fixed one-hour windows that start at the first accepted
 /// upload. Refused uploads are not counted.
-#[derive(Default)]
 pub struct RateLimiter {
     windows: HashMap<String, (i64, u32)>,
+    /// The same fixed-window count over all names.
+    global: (i64, u32),
+    max_global: u32,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self { windows: HashMap::new(), global: (0, 0), max_global: MAX_UPLOADS_PER_HOUR_TOTAL }
+    }
 }
 
 impl RateLimiter {
     pub fn try_acquire(&mut self, name: &str, now_ms: i64) -> bool {
+        if now_ms - self.global.0 >= HOUR_MS || now_ms < self.global.0 {
+            self.global = (now_ms, 0);
+        }
+        if self.global.1 >= self.max_global {
+            return false;
+        }
         if self.windows.len() > 256 {
             self.windows.retain(|_, (start, _)| now_ms - *start < HOUR_MS);
         }
@@ -277,6 +339,7 @@ impl RateLimiter {
             return false;
         }
         e.1 += 1;
+        self.global.1 += 1;
         true
     }
 }
@@ -379,6 +442,44 @@ mod tests {
         assert!(pending_requests(d.path(), NOON + REQUEST_TTL_MS + 1).await.is_empty());
         assert!(!path.exists(), "expired request deleted");
         assert!(pending_requests(d.path(), NOON).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reserve_prunes_then_refuses_over_the_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let old = put(d.path(), "a", "2026-12-10", "100000-x.log.gz", 100);
+        let new = put(d.path(), "a", "2026-12-17", "100000-x.log.gz", 100);
+        let (total, pruning) = (AtomicU64::new(scan_total(d.path())), AtomicBool::new(false));
+        assert!(reserve(d.path(), &total, &pruning, 250, 40, NOON).await, "240 fits, no prune");
+        assert!(old.exists());
+        // 240 + 100 > 250: pruning down to 150 drops the oldest file and makes room.
+        assert!(reserve(d.path(), &total, &pruning, 250, 100, NOON).await);
+        assert!(!old.exists() && new.exists());
+        assert_eq!(total.load(Ordering::Acquire), 200, "rescanned 100 plus the booking");
+        assert!(!reserve(d.path(), &total, &pruning, 250, 300, NOON).await, "bigger than the cap itself");
+        assert!(!new.exists(), "everything was pruned trying");
+        assert!(!pruning.load(Ordering::Acquire), "guard released");
+    }
+
+    #[test]
+    fn global_hourly_cap_spans_names() {
+        let mut r = RateLimiter::default();
+        for i in 0..MAX_UPLOADS_PER_HOUR_TOTAL {
+            assert!(r.try_acquire(&format!("n{i}"), NOON), "upload {i}");
+        }
+        assert!(!r.try_acquire("fresh", NOON + 1000), "121st refused whatever the name");
+        assert!(r.try_acquire("fresh", NOON + HOUR_MS), "new window");
+    }
+
+    #[tokio::test]
+    async fn scan_total_matches_prune_result() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(scan_total(d.path()), 0);
+        put(d.path(), "a", "2026-12-10", "100000-x.log.gz", 100);
+        put(d.path(), "b", "2026-12-17", "100000-x.log.gz", 50);
+        assert_eq!(scan_total(d.path()), 150);
+        assert_eq!(prune_logs(d.path(), NOON, 100).await, 50);
+        assert_eq!(scan_total(d.path()), 50);
     }
 
     #[test]

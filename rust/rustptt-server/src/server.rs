@@ -339,6 +339,8 @@ pub struct Server {
     /// A remote-log-request round (or the hourly prune) is still running.
     log_requesting: Arc<AtomicBool>,
     log_pruning: Arc<AtomicBool>,
+    /// Bytes of stored logs: scanned at startup, added to per accepted upload, reset by every prune.
+    pub(crate) log_total: Arc<AtomicU64>,
     /// Coalesces location `UPDATE`s to one per member per second. Never held with world.
     pending_updates: Mutex<PendingUpdates>,
     /// When the last accepted `LOCATE_NOW` went out (one server-wide cooldown).
@@ -377,6 +379,7 @@ impl Server {
             log_rate: Mutex::new(RateLimiter::default()),
             log_requesting: Arc::new(AtomicBool::new(false)),
             log_pruning: Arc::new(AtomicBool::new(false)),
+            log_total: Arc::new(AtomicU64::new(0)),
             pending_updates: Mutex::new(PendingUpdates::default()),
             last_locate_now: Mutex::new(None),
             #[cfg(feature = "denoise")]
@@ -821,13 +824,21 @@ impl Server {
         let reason = m.reason.unwrap_or_default();
         let dir = self.cfg.data_dir.clone();
         let client = client.clone();
+        let (total, pruning, cap) = (self.log_total.clone(), self.log_pruning.clone(), self.cfg.log_max_total);
         tokio::spawn(async move {
+            let n = data.len() as u64;
+            if !logs::reserve(&dir, &total, &pruning, cap, n, now).await {
+                warn!(%name, "log upload refused: storage full");
+                client.send(ack(Some("storage full")));
+                return;
+            }
             match logs::save_log(&dir, &name, &reason, &data, now).await {
                 Ok(path) => {
                     info!(%name, path = %path.display(), size = data.len(), "log stored");
                     client.send(ack(None));
                 }
                 Err(e) => {
+                    total.fetch_sub(n, Ordering::AcqRel);
                     warn!(%name, "log write failed: {e:#}");
                     client.send(ack(Some("write failed")));
                 }
@@ -886,7 +897,8 @@ impl Server {
         }
         let srv = self.clone();
         tokio::spawn(async move {
-            logs::prune_logs(&srv.cfg.data_dir, now_ms, logs::MAX_TOTAL).await;
+            let left = logs::prune_logs(&srv.cfg.data_dir, now_ms, srv.cfg.log_max_total).await;
+            srv.log_total.store(left, Ordering::Release);
             srv.log_pruning.store(false, Ordering::Release);
         });
     }

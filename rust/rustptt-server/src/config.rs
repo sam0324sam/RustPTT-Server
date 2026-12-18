@@ -38,6 +38,8 @@ pub struct Config {
     /// Directory the server serves APK updates from (`RUSTPTT_OTA_DIR`; unset or empty means
     /// `<data_dir>/ota`). The server only reads it.
     pub ota_dir: PathBuf,
+    /// Cap on the total size of stored logs (not an env setting; tests lower it).
+    pub log_max_total: u64,
 }
 
 impl Default for Config {
@@ -60,6 +62,7 @@ impl Default for Config {
             locate_now_cooldown: Duration::from_secs(60),
             location_dir: None,
             ota_dir: PathBuf::from("/data/ota"),
+            log_max_total: crate::logs::MAX_TOTAL,
         }
     }
 }

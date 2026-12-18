@@ -44,6 +44,8 @@ struct Cache {
     /// The sha256 last announced with "ota: offering", so a touched-but-identical file is not
     /// announced again.
     announced: Option<String>,
+    /// Which of (json, apk) existed when a half-present pair was last warned about.
+    warned_partial: Option<(bool, bool)>,
 }
 
 pub struct OtaStore {
@@ -67,11 +69,19 @@ impl OtaStore {
         let json_path = self.dir.join("latest.json");
         let apk_path = self.apk_path();
         let mut cache = self.cache.lock().await;
-        let (Ok(jm), Ok(am)) = (tokio::fs::metadata(&json_path).await, tokio::fs::metadata(&apk_path).await) else {
+        let (jm, am) = (tokio::fs::metadata(&json_path).await, tokio::fs::metadata(&apk_path).await);
+        let (Ok(jm), Ok(am)) = (jm.as_ref(), am.as_ref()) else {
+            let state = (jm.is_ok(), am.is_ok());
+            // Exactly one present: say so once per state, or radios just see size 0 unexplained.
+            if state.0 != state.1 && cache.warned_partial != Some(state) {
+                warn!("ota: only {} exists in {}, offering nothing", if state.0 { "latest.json" } else { "latest.apk" }, self.dir.display());
+            }
+            cache.warned_partial = (state.0 != state.1).then_some(state);
             cache.key = None;
             cache.info = None;
             return None;
         };
+        cache.warned_partial = None;
         let key: Key = (jm.modified().ok(), jm.len(), am.modified().ok(), am.len());
         if cache.key == Some(key) {
             return cache.info.clone();
