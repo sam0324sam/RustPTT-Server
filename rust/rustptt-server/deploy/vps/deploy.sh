@@ -8,6 +8,7 @@
 #                     container straight to the VPS; it is never written on this PC.
 #                     NAS_SSH (default "nas") and NAS_CONTAINER (default "rustptt-rs") pick
 #                     the source.
+# --ota-key FILE    (install.sh option) FILE is a public key file on this PC; it is copied over.
 # Other options go to install.sh, e.g. --server-password 5566, --no-firewall.
 # SSH_OPTS adds ssh/scp options for the VPS, e.g. SSH_OPTS="-o Port=2222 -i key".
 set -euo pipefail
@@ -16,15 +17,17 @@ deploy_dir=$(cd "$(dirname "$0")" && pwd)
 dist=$(cd "$deploy_dir/../../.." && pwd)/dist
 build=0
 state_from_nas=0
+ota_key_local=
 args=()
 while [ $# -gt 1 ]; do
   case "$1" in
     --build) build=1; shift ;;
     --state-from-nas) state_from_nas=1; shift ;;
+    --ota-key) ota_key_local=${2:?}; shift 2 ;;
     *) args+=("$1"); shift ;;
   esac
 done
-[ $# -eq 1 ] || { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -eq 1 ] || { sed -n "2,15p" "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 host=$1
 read -r -a ssh_opts <<<"${SSH_OPTS:-}"
 
@@ -44,11 +47,17 @@ if [ "$state_from_nas" -eq 1 ]; then
   args+=(--state "$remote_state")
 fi
 
+remote_key=/root/.rustptt-ota-key.pub
+if [ -n "$ota_key_local" ]; then
+  [ -f "$ota_key_local" ] || { echo "no such key file: $ota_key_local" >&2; exit 1; }
+  scp -q "${ssh_opts[@]+"${ssh_opts[@]}"}" "$ota_key_local" "$host:$remote_key"
+  args+=(--ota-key "$remote_key")
+fi
 quoted=""
 [ ${#args[@]} -eq 0 ] || quoted=$(printf ' %q' "${args[@]}")
 ssh "${ssh_opts[@]+"${ssh_opts[@]}"}" "$host" "set -e
   cd /root && rm -rf '$name' && tar -xzf '$name.tar.gz'
   cd '$name' && sha256sum -c --quiet SHA256SUMS
   ./install.sh$quoted && rc=0 || rc=\$?
-  rm -f $remote_state
+  rm -f $remote_state $remote_key
   exit \$rc"

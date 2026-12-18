@@ -4,6 +4,8 @@
 # Installs twice (fresh install, then upgrade) and checks the result. Then runs the data disk
 # scenario: a loop device stands in for the separate location disk (formatted once, never
 # again; voice keeps working without it; the server takes it over once it is mounted again).
+# The first install also sets up the OTA push account (--ota-key): the scenario pushes an APK
+# over ssh the way CI does and checks the server offers it.
 #
 #   run-vps-sim.sh [--keep] [deploy.sh options...]
 #     --keep  leave the container running afterwards (RustPTT on this PC's port 64748)
@@ -50,6 +52,7 @@ MSYS_NO_PATHCONV=1 docker run -d --name "$name" --hostname vps-sim \
 MSYS_NO_PATHCONV=1 docker exec "$name" mount --make-rshared /
 
 ssh-keygen -q -t ed25519 -N '' -f "$key_dir/id"
+ssh-keygen -q -t ed25519 -N '' -C ci-sim -f "$key_dir/ota"
 MSYS_NO_PATHCONV=1 docker exec -i "$name" sh -c 'cat >/root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys' <"$key_dir/id.pub"
 export SSH_OPTS="-o Port=2222 -o IdentityFile=$key_dir/id -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 read -r -a ssh_opts <<<"$SSH_OPTS"
@@ -95,7 +98,7 @@ run_checks() {
 }
 
 echo "### fresh install"
-"$deploy" "$@" "$host"
+"$deploy" "$@" --ota-key "$key_dir/ota.pub" "$host"
 echo "### upgrade (same bundle again)"
 "$deploy" "$@" "$host"
 
@@ -109,9 +112,49 @@ check "env file is 0600 root"       "[ \$(stat -c %a:%U /etc/rustptt-server/rust
 check "state file is 0600 rustptt"  "[ \$(stat -c %a:%U /var/lib/rustptt-server/rustptt-server.json) = 600:rustptt ]"
 check "journald limit installed"    "test -f /etc/systemd/journald.conf.d/90-rustptt.conf"
 check "denoise loaded"              "journalctl -u rustptt-server -o cat | grep -q 'denoise: DPDFNet loaded'"
+check "ota account restricted"      "f=/home/rustptt-ota/.ssh/authorized_keys; [ \$(stat -c %a:%U \$f) = 600:rustptt-ota ] && [ \$(grep -c . \$f) -ge 1 ] && ! grep -v '^restrict,command=\"/usr/local/bin/rustptt-ota-receive /var/lib/rustptt-ota\" ssh-' \$f | grep -q ."
+check "ota dir and env"             "[ \$(stat -c %a:%U /var/lib/rustptt-ota) = 755:rustptt-ota ] && grep -q '^RUSTPTT_OTA_DIR=/var/lib/rustptt-ota\$' /etc/rustptt-server/rustptt-server.env && [ \$(passwd -S rustptt-ota | cut -d' ' -f2) = L ]"
+check "firewall allows ssh on 22"   "nft list chain inet rustptt input | grep -E 'tcp dport .*22.*accept'"
 echo "info server RSS: $(ps -o rss= -C rustptt-server | awk '{printf "%.0f MiB", $1/1024}')"
 echo "info memory: $(free -m | awk '/^Mem:/ {print $3 " MiB used of " $2}')"
 echo "info journal: $(journalctl -u rustptt-server -o cat | grep -E 'listening' | tail -n1)"
+EOF
+
+echo "### ota: push an apk over ssh like CI"
+# Same bundle shape as CI: latest.apk + latest.json in a tar on stdin.
+push_apk() {  # push_apk VERSION_NAME CODE: 200 KiB of new random data every time
+  local d rc=0; d=$(mktemp -d)
+  head -c 204800 /dev/urandom >"$d/latest.apk"
+  printf '{"version_code":%s,"version_name":"%s","sha256":"%s","size":204800,"commit":"sim"}\n' \
+    "$2" "$1" "$(sha256sum "$d/latest.apk" | cut -d' ' -f1)" >"$d/latest.json"
+  (cd "$d" && tar -cf - latest.apk latest.json) \
+    | ssh "${ssh_opts[@]}" -i "$key_dir/ota" rustptt-ota@127.0.0.1 "this command is ignored" || rc=$?
+  rm -rf "$d"
+  return $rc
+}
+c=$(cursor)
+push_apk v-aaa 4000001 || echo "info push failed"
+run_checks c="$c" <<'EOF'
+check "ota receive works"           "[ -f /var/lib/rustptt-ota/latest.json ] && [ \$(stat -c %a:%U /var/lib/rustptt-ota/latest.apk) = 644:rustptt-ota ]"
+check "server offers the pushed apk" "log_since \"\$c\" 'ota: offering v-aaa (204800 bytes)' 45"
+EOF
+# Same lengths, new content: only the mtimes tell the server it changed.
+c=$(cursor)
+push_apk v-bbb 4000001 || echo "info push failed"
+run_checks c="$c" <<'EOF'
+check "same-length apk is noticed"  "log_since \"\$c\" 'ota: offering v-bbb (204800 bytes)' 45"
+EOF
+# The account can do nothing else: a command is ignored, no shell, old files stay.
+bad_rc=0; bad_out=$(echo junk | ssh "${ssh_opts[@]}" -i "$key_dir/ota" rustptt-ota@127.0.0.1 id 2>&1) || bad_rc=$?
+shell_rc=0; ssh "${ssh_opts[@]}" -i "$key_dir/ota" -tt rustptt-ota@127.0.0.1 true </dev/null >/dev/null 2>&1 || shell_rc=$?
+run_checks bad_rc="$bad_rc" bad_out="$bad_out" shell_rc="$shell_rc" <<'EOF'
+check "ota account runs only the receiver" "[ \$bad_rc -ne 0 ] && ! echo \"\$bad_out\" | grep -q uid= && [ \$shell_rc -ne 0 ] && grep -q '\"version_name\":\"v-bbb\"' /var/lib/rustptt-ota/latest.json"
+EOF
+
+echo "### ota: re-running install with the key adds nothing"
+"$deploy" "$@" --ota-key "$key_dir/ota.pub" "$host" || echo "info deploy failed"
+run_checks <<'EOF'
+check "ota key not duplicated"      "[ \$(grep -c . /home/rustptt-ota/.ssh/authorized_keys) -eq 1 ] && [ -f /var/lib/rustptt-ota/latest.apk ] && systemctl is-active --quiet rustptt-server"
 EOF
 
 echo "### data disk: format a new disk"
@@ -158,6 +201,7 @@ remote "mount $mnt" || true
 run_checks c="$c" mnt="$mnt" <<'EOF'
 check "disk taken over within 35 s" "log_since \"\$c\" \"locations: disk mode.*\$mnt\" 35"
 check "sentinel survived"           "[ -f \$mnt/sentinel ]"
+check "ota setup kept without --ota-key" "[ \$(grep -c '^restrict,command=' /home/rustptt-ota/.ssh/authorized_keys) -eq 1 ] && grep -q '^RUSTPTT_OTA_DIR=' /etc/rustptt-server/rustptt-server.env"
 EOF
 
 exit $fail

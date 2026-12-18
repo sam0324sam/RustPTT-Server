@@ -16,6 +16,7 @@ under systemd.
 | Swap file, only if the machine has none; `vm.swappiness=10` | 1 GB by default |
 | journald limit | 200 MB |
 | Optional location data disk (`--data-disk`), mounted by UUID | `/var/lib/rustptt-locations` |
+| Optional APK push (`--ota-key`): account `rustptt-ota`, restricted SSH, `rustptt-ota-receive` | `/var/lib/rustptt-ota`, `/usr/local/bin/rustptt-ota-receive` |
 
 ## Deploy from this PC
 
@@ -50,6 +51,89 @@ nano /etc/rustptt-server/rustptt-server.env && systemctl restart rustptt-server
 ```
 
 `install.sh --help` lists the install options. Running it again is an upgrade.
+
+## Push APK updates (OTA)
+
+The server offers the newest APK to the radios over their Mumble connection. CI hands the APK
+to the server with an SSH login that can do nothing else.
+
+```bash
+# Create a key pair once; the private half goes into the CI secret OTA_SSH_KEY
+ssh-keygen -t ed25519 -N '' -C ci-ota -f ota_key
+
+# Install (or re-run the install) with the public half. --ota-key may be given again later to
+# add another key; keys are never duplicated, and a run without --ota-key keeps the setup.
+rust/rustptt-server/deploy/vps/deploy.sh --ota-key ota_key.pub root@VPS_IP
+```
+
+`--ota-key` creates the system account `rustptt-ota` (password locked, shell `/bin/sh`), the
+directory `/var/lib/rustptt-ota` (0755, owned by `rustptt-ota`) and
+`/home/rustptt-ota/.ssh/authorized_keys` (0600). Every line there is
+
+```
+restrict,command="/usr/local/bin/rustptt-ota-receive /var/lib/rustptt-ota" ssh-ed25519 AAAA... ci-ota
+```
+
+so the key cannot get a shell, a TTY or port forwarding, and whatever command the client asks
+for is ignored. It also installs `jq` (if missing), puts `RUSTPTT_OTA_DIR=/var/lib/rustptt-ota`
+in the env file, and the server reads that directory (read-only). The firewall already
+allows ssh on port 22 (the ports `sshd` listens on).
+
+`rustptt-ota-receive` reads a tar archive from stdin (at most 128 MiB) holding exactly
+`latest.apk` and `latest.json` as plain files (`version_code`, `version_name`, `sha256`,
+`size`, `commit`). It checks them in a scratch directory (size and sha256 must match the APK),
+and only then renames `latest.apk` and then `latest.json` into place with fresh timestamps. Any
+problem leaves the old files untouched and exits non-zero. Push by hand:
+
+```bash
+tar -cf - latest.apk latest.json | ssh -i ota_key -p 22 rustptt-ota@VPS_IP update
+# prints: ok <version_name> <sha256>
+```
+
+The server notices a new APK within 30 s and logs `ota: offering <version_name> (<size> bytes)`.
+
+CI secrets: `OTA_SSH_KEY` (the private key), `OTA_TARGETS` (one `host:port` per line) and
+`OTA_KNOWN_HOSTS` (the server's host key, from `ssh-keyscan -p PORT -t ed25519 HOST`; for a
+port other than 22 each line reads `[HOST]:PORT ssh-ed25519 AAAA...`). With a secret missing,
+CI skips the push.
+
+## Collect logs from a radio
+
+A radio uploads its log when asked. On the VPS, as root (logs are 0600 owned by `rustptt`, so
+reading them needs `sudo` too):
+
+```bash
+sudo sh -c 'set -a; . /etc/rustptt-server/rustptt-server.env; exec /usr/local/bin/rustptt-server request-log NAME'
+# logs arrive under <data_dir>/logs/<name>/<date>/<HHMMSS>-<reason>.log.gz
+sudo ls -lR /var/lib/rustptt-server/logs/NAME
+sudo zcat /var/lib/rustptt-server/logs/NAME/2026-12-18/*.log.gz | less
+```
+
+The request is kept until the radio is online (24 h at most). Logs are kept 14 days, 500 MB in
+total. On the NAS container the same command is
+`docker exec rustptt-rs rustptt-server request-log NAME`.
+
+## NAS staging VM
+
+Before a change goes to the VPS it is tried on a Debian 13 VM on the NAS that matches the VPS
+(1 vCPU, 512 MB), installed with the same `install.sh`:
+
+1. Create the VM (Debian 13, 1 vCPU, 512 MB). Network: bridged to the LAN with a fixed IP. CPU
+   mode `host-passthrough` (the denoise code needs the host's instruction set; the default
+   emulated CPU is too slow). Add a second virtual disk for `--data-disk` (a `/dev/vdb` path;
+   add `--format-new-disk` the first time).
+2. On the router forward external TCP **47022** to VM port **22** (ssh for the OTA push) and
+   **64738 TCP and UDP** to the VM.
+3. Deploy like on a VPS, with the OTA key:
+
+   ```bash
+   rust/rustptt-server/deploy/vps/deploy.sh --ota-key ota_key.pub --data-disk /dev/vdb --format-new-disk root@VM_IP
+   ```
+
+4. Add the VM's host key to the CI secret `OTA_KNOWN_HOSTS` as `[PUBLIC_HOST]:47022 ssh-ed25519 AAAA...`
+   (take the key from `ssh-keyscan -p 22 -t ed25519 VM_IP` on the LAN, and replace the host part)
+   and add `PUBLIC_HOST:47022` to `OTA_TARGETS`.
+5. Keep the VM's sshd key-only (`PasswordAuthentication no` in `/etc/ssh/sshd_config`).
 
 ## Location data disk (optional)
 
@@ -118,4 +202,6 @@ system disk is root-only (mode 0000), so nothing is written there by mistake.
 512 MB and 1 CPU, and deploys the newest bundle into it with `deploy.sh`: a fresh install,
 then an upgrade. It then checks the result. It also runs the data disk steps on a loop
 device: format once, never format again, voice without the disk, takeover when it is mounted
-again. With `--keep` the container stays up, and clients can connect to this PC on port 64748.
+again. The first install uses `--ota-key`, and the OTA part pushes an APK over ssh as CI does,
+checks that the server offers it (also when the new APK has the same length), and that the account
+can run nothing else. With `--keep` the container stays up, and clients can connect to this PC on port 64748.

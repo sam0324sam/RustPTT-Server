@@ -17,9 +17,14 @@
 #                           .rustptt-locations marker; nothing is changed otherwise.
 #   --format-new-disk       allow formatting the --data-disk (ext4), only if it is blank: no
 #                           filesystem, partition table or other signature
+#   --ota-key FILE          set up APK update pushes from CI: a restricted SSH account
+#                           (rustptt-ota) whose only power is to drop latest.apk/latest.json into
+#                           /var/lib/rustptt-ota, which the server offers to the radios. FILE
+#                           holds the CI public key(s), one per line; keys are added, never
+#                           duplicated. Needs jq (installed if missing).
 #
 # Re-running is an upgrade: the binary and unit files are replaced and the service restarted.
-# The env file, state, swap and data disk setup are kept unless an option above changes them.
+# The env file, state, swap, data disk and OTA setup are kept unless an option above changes them.
 set -euo pipefail
 
 BIN_DST=/usr/local/bin/rustptt-server
@@ -33,6 +38,9 @@ LOC_MNT=/var/lib/rustptt-locations
 LOC_MARKER=.rustptt-locations
 LOC_UUID_FILE=$ETC/datadisk.uuid
 LOC_DROPIN=$UNIT_DIR/rustptt-server.service.d/datadisk.conf
+OTA_USER=rustptt-ota
+OTA_DIR=/var/lib/rustptt-ota
+OTA_BIN=/usr/local/bin/rustptt-ota-receive
 
 here=$(cd "$(dirname "$0")" && pwd)
 state_src=""
@@ -42,6 +50,7 @@ swap_mb=1024
 firewall=1
 data_disk=""
 format_new_disk=0
+ota_key=""
 
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
@@ -55,7 +64,8 @@ while [ $# -gt 0 ]; do
     --no-firewall) firewall=0; shift ;;
     --data-disk) data_disk=${2:?}; shift 2 ;;
     --format-new-disk) format_new_disk=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --ota-key) ota_key=${2:?}; shift 2 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
@@ -178,6 +188,18 @@ if [ -n "$data_disk" ] || [ -f "$LOC_UUID_FILE" ]; then
   [ -f "$here/rustptt-server-datadisk.conf" ] || die "rustptt-server-datadisk.conf not found next to install.sh"
 fi
 
+if [ -n "$ota_key" ]; then
+  [ -f "$ota_key" ] || die "OTA key file $ota_key not found"
+  [ -f "$here/rustptt-ota-receive" ] || die "rustptt-ota-receive not found next to install.sh"
+  ota_keys=$(grep -v -E '^[[:space:]]*(#|$)' "$ota_key" || true)
+  [ -n "$ota_keys" ] || die "OTA key file $ota_key holds no public key"
+  # Bare public keys only: no options in front (the forced command is added here).
+  while IFS= read -r line; do
+    [[ "$line" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\ [A-Za-z0-9+/]+=*(\ .*)?$ ]] \
+      || die "OTA key file $ota_key: not a plain public key line: ${line:0:40}"
+  done <<<"$ota_keys"
+fi
+
 disk_dev=""
 disk_format=0
 if [ -n "$data_disk" ]; then
@@ -245,6 +267,56 @@ if [ -n "$server_password" ]; then
 fi
 port=$(sed -n 's/^MUMBLE_CONFIG_PORT=//p' "$ENV_FILE" | tail -n1)
 port=${port:-64738}
+
+# --- OTA push account. Set up with --ota-key; a later run without it keeps what is there
+# (and refreshes the receiver script).
+if [ -n "$ota_key" ] || id "$OTA_USER" >/dev/null 2>&1; then
+  step "OTA receiver ($OTA_USER, $OTA_DIR)"
+  if ! command -v jq >/dev/null; then
+    step "installing jq"
+    apt-get update -q >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends jq >/dev/null
+  fi
+  if ! id "$OTA_USER" >/dev/null 2>&1; then
+    useradd --system --create-home --home-dir "/home/$OTA_USER" --shell /bin/sh "$OTA_USER"
+  fi
+  passwd -l "$OTA_USER" >/dev/null   # no password login; keys only
+  install -d -m 0755 -o "$OTA_USER" -g "$OTA_USER" "$OTA_DIR"
+  if [ -f "$here/rustptt-ota-receive" ]; then
+    install -m 0755 "$here/rustptt-ota-receive" "$OTA_BIN.new"
+    mv -f "$OTA_BIN.new" "$OTA_BIN"
+  fi
+  [ -x "$OTA_BIN" ] || die "$OTA_BIN is missing; run install.sh from a bundle that has rustptt-ota-receive"
+  ota_home=$(getent passwd "$OTA_USER" | cut -d: -f6)
+  install -d -m 0700 -o "$OTA_USER" -g "$OTA_USER" "$ota_home/.ssh"
+  ak=$ota_home/.ssh/authorized_keys
+  if [ -n "$ota_key" ]; then
+    tmp=$(mktemp "$ota_home/.ssh/.ak.XXXXXX")
+    # Keep the lines already there that have exactly the restricted form (none other is
+    # trusted), then add each new key unless its type and key data are already present.
+    prefix="restrict,command=\"$OTA_BIN $OTA_DIR\" "
+    if [ -f "$ak" ]; then
+      while IFS= read -r line; do
+        case "$line" in "$prefix"*) printf '%s\n' "$line" ;; esac
+      done <"$ak" >"$tmp"
+    fi
+    while IFS= read -r line; do
+      keydata=${line%% *}
+      rest=${line#* }
+      keydata="$keydata ${rest%% *}"
+      grep -q -F -e " $keydata" "$tmp" 2>/dev/null || printf '%s%s\n' "$prefix" "$line" >>"$tmp"
+    done <<<"$ota_keys"
+    chown "$OTA_USER:$OTA_USER" "$tmp"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$ak"
+  fi
+  [ -f "$ak" ] || echo "warning: $ak does not exist; no CI key can push updates (run install.sh with --ota-key)" >&2
+  tmp=$(mktemp "$ETC/.env.XXXXXX")
+  grep -v '^RUSTPTT_OTA_DIR=' "$ENV_FILE" >"$tmp" || true
+  printf 'RUSTPTT_OTA_DIR=%s\n' "$OTA_DIR" >>"$tmp"
+  chmod 0600 "$tmp"
+  mv "$tmp" "$ENV_FILE"
+fi
 
 if [ "$swap_mb" -gt 0 ] && [ -z "$(swapon --noheadings --show=NAME)" ]; then
   step "creating ${swap_mb} MB swap file"

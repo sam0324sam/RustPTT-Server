@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Receives an APK update pushed by CI over a restricted SSH login and publishes it for
+# RustPTT-Server to offer to the radios.
+#
+#   rustptt-ota-receive <ota_dir>      (tar archive on stdin)
+#
+# Meant to be the forced command of an authorized_keys line:
+#   restrict,command="/usr/local/bin/rustptt-ota-receive /var/lib/rustptt-ota" ssh-ed25519 ...
+# Whatever command the client asked for (SSH_ORIGINAL_COMMAND) is ignored; the directory comes
+# only from the argument.
+#
+# The archive holds exactly latest.apk and latest.json (version_code, version_name, sha256,
+# size, ...), at most 128 MiB. Both are checked in a scratch directory inside <ota_dir>; only
+# then are they renamed into place, the apk first and the json second. The old files stay
+# untouched on any failure. Needs jq.
+set -euo pipefail
+umask 022
+unset SSH_ORIGINAL_COMMAND
+
+max=$((128 * 1024 * 1024))
+fail() { echo "error: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] || fail "usage: rustptt-ota-receive <ota_dir>"
+dir=${1%/}
+[ -d "$dir" ] && [ ! -L "$dir" ] || fail "$dir is not a directory"
+[ "$(stat -c %u "$dir")" = "$(id -u)" ] || fail "$dir is not owned by $(id -un)"
+command -v jq >/dev/null || fail "jq is not installed"
+
+# Leftovers of an earlier run that was killed.
+find "$dir" -maxdepth 1 -name '.incoming.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+
+tmp=$(mktemp -d "$dir/.incoming.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+# One byte more than the limit tells "exactly at the limit" from "over it".
+head -c $((max + 1)) >"$tmp/bundle.tar"
+[ "$(stat -c %s "$tmp/bundle.tar")" -le "$max" ] || fail "bundle is over 128 MiB"
+
+# Exactly two members, named latest.apk and latest.json, both plain files (a name with a
+# newline in it would show up as an extra line).
+names=$(tar -tf "$tmp/bundle.tar" | LC_ALL=C sort) || fail "not a tar archive"
+[ "$names" = $'latest.apk\nlatest.json' ] || fail "bundle must hold exactly latest.apk and latest.json"
+types=$(tar -tvf "$tmp/bundle.tar" | cut -c1 | sort -u) || fail "not a tar archive"
+[ "$types" = - ] || fail "bundle members must be plain files"
+
+mkdir "$tmp/x"
+# -m: files get the time of extraction, so the server sees a changed apk even when the new
+# one has the same length. ulimit -f (1 KiB units) caps what a sparse member could expand to.
+(ulimit -f $((256 * 1024)); tar -xmf "$tmp/bundle.tar" -C "$tmp/x" --no-same-owner --no-same-permissions) \
+  || fail "cannot extract the bundle"
+rm -f "$tmp/bundle.tar"
+[ -f "$tmp/x/latest.apk" ] && [ ! -L "$tmp/x/latest.apk" ] \
+  && [ -f "$tmp/x/latest.json" ] && [ ! -L "$tmp/x/latest.json" ] || fail "bundle members must be plain files"
+[ "$(find "$tmp/x" -mindepth 1 | wc -l)" -eq 2 ] || fail "unexpected files in the bundle"
+
+json=$tmp/x/latest.json
+apk=$tmp/x/latest.apk
+jq -e '
+  type == "object"
+  and (.version_code | type == "number" and . == floor and . >= 1 and . <= 4294967295)
+  and (.version_name | type == "string" and length > 0)
+  and (.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+  and (.size | type == "number" and . == floor and . >= 0)
+' "$json" >/dev/null 2>&1 || fail "latest.json is not valid (version_code, version_name, sha256, size)"
+
+want_size=$(jq -r '.size' "$json")
+want_sha=$(jq -r '.sha256' "$json")
+[ "$(stat -c %s "$apk")" = "$want_size" ] || fail "latest.apk size does not match latest.json"
+have_sha=$(sha256sum "$apk" | cut -d' ' -f1)
+[ "$have_sha" = "$want_sha" ] || fail "latest.apk sha256 does not match latest.json"
+version_name=$(jq -r '.version_name' "$json" | tr -cd '[:print:]')
+
+chmod 0644 "$apk" "$json"
+# Renames inside one directory: a server that has the old apk open keeps reading the old file.
+mv -f "$apk" "$dir/latest.apk"
+mv -f "$json" "$dir/latest.json"
+echo "ok $version_name $want_sha"

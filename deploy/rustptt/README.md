@@ -58,3 +58,7 @@ RustPTT 用戶端在**行動網路**下改走「TCP 待機」：語音經既有 
 - 手機突然斷網（沒來得及斷線）時，伺服器最多要 **10 分鐘**才會把「殭屍使用者」從頻道清掉（原本 75 秒）。
 - 學習期間每支手機多一條閒置的探測 TCP 連線（約 30 分鐘，學完即關閉）。
 - 行動網路下語音走 TCP：遇到嚴重掉包時可能比 UDP 多一點延遲抖動，PTT 對講通常感覺不出來。
+
+## APK 更新與日誌（OTA / logs）
+
+OTA 推送與遠端日誌由 Rust 伺服器負責，這個 Docker（C++ murmur）部署不支援。設定方式（受限 SSH 帳號、`--ota-key`、NAS 暫存 VM）見 `rust/rustptt-server/deploy/vps/README.md`。Rust 伺服器的容器內要日誌：`docker exec rustptt-rs rustptt-server request-log <名稱>`。
