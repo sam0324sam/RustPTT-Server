@@ -2,7 +2,7 @@
 //! snapshot chunking. Pure logic: no file I/O and no networking. The writer thread and the
 //! server wiring live elsewhere and use `export` / `merge` to persist and restore state.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use prost::encoding::encoded_len_varint;
 use prost::Message;
@@ -192,6 +192,8 @@ pub struct LatestMember {
     pub last_seen_ms: i64,
     pub last_fix: Option<FixRow>,
     pub health: Option<HealthRow>,
+    /// Points written to the jsonl per fix date (UTC+8), for the per-day cap.
+    pub day_counts: BTreeMap<String, u32>,
 }
 
 /// Contents of `latest.json`.
@@ -228,6 +230,8 @@ struct Member {
     window_start: Option<i64>,
     window_count: u32,
     window_warned: bool,
+    /// Points put into `accepted` (jsonl) per fix date; only dates inside the validity window.
+    day_counts: BTreeMap<String, u32>,
 }
 
 impl Member {
@@ -310,6 +314,8 @@ impl LocationStore {
         let m = self.members.get_mut(&key).expect("member just ensured");
         m.name = name.to_string();
         m.last_seen_ms = now_ms;
+        let oldest = utc8_date(now_ms - MAX_AGE_MS);
+        m.day_counts.retain(|d, _| *d >= oldest);
 
         for f in processed {
             let p = Pt::from_proto(f);
@@ -341,7 +347,12 @@ impl LocationStore {
                 m.track_insert(p);
                 out.today.push(p.to_proto());
             }
-            out.accepted.push(p.to_proto());
+            // jsonl cap: further points of a full date stay in memory but are not written.
+            let n = m.day_counts.entry(utc8_date(p.t)).or_insert(0);
+            if (*n as usize) < MAX_TRACK_PER_DAY {
+                *n += 1;
+                out.accepted.push(p.to_proto());
+            }
         }
         if let Some(h) = health {
             m.health = Some(*h);
@@ -399,6 +410,7 @@ impl LocationStore {
                     last_seen_ms: m.last_seen_ms,
                     last_fix: m.last_fix.map(Pt::to_row),
                     health: m.health.as_ref().map(HealthRow::from_proto),
+                    day_counts: m.day_counts.clone(),
                 })
                 .collect(),
         }
@@ -407,7 +419,8 @@ impl LocationStore {
     /// Fold persisted state into this store. Same member: the newer last fix wins; `last_seq`,
     /// `last_time_ms` and `last_seen_ms` take the larger value; today's rows are de-duplicated
     /// by `(seq, time_ms)` and sorted by time. Call `roll_day` first so "today" is current.
-    pub fn merge(&mut self, latest: LatestFile, today_rows: Vec<(String, mp::RustpttFix)>) {
+    pub fn merge(&mut self, latest: LatestFile, today_rows: Vec<(String, mp::RustpttFix)>, now_ms: i64) {
+        self.roll_day(now_ms);
         for lm in latest.members {
             let key = if lm.key.is_empty() { lm.name.to_lowercase() } else { lm.key.clone() };
             if !self.members.contains_key(&key) {
@@ -429,10 +442,16 @@ impl LocationStore {
             m.last_seq = m.last_seq.max(lm.last_seq);
             m.last_time_ms = m.last_time_ms.max(lm.last_time_ms);
             m.last_seen_ms = m.last_seen_ms.max(lm.last_seen_ms);
+            for (d, c) in &lm.day_counts {
+                let e = m.day_counts.entry(d.clone()).or_insert(0);
+                *e = (*e).max(*c);
+            }
             if let Some(row) = &lm.last_fix {
                 m.note_last_fix(Pt::from_row(row));
             }
         }
+        let mut seen: HashMap<String, HashSet<(u64, i64)>> = HashMap::new();
+        let mut row_counts: HashMap<String, BTreeMap<String, u32>> = HashMap::new();
         for (name, fix) in today_rows {
             let p = Pt::from_proto(&fix);
             let key = name.to_lowercase();
@@ -447,8 +466,22 @@ impl LocationStore {
             m.last_seq = m.last_seq.max(p.seq);
             m.last_time_ms = m.last_time_ms.max(p.t);
             m.note_last_fix(p);
-            if utc8_date(p.t) == day && !m.track.iter().any(|q| q.seq == p.seq && q.t == p.t) {
+            let date = utc8_date(p.t);
+            let set = seen
+                .entry(key.clone())
+                .or_insert_with(|| m.track.iter().map(|q| (q.seq, q.t)).collect());
+            if date == day && set.insert((p.seq, p.t)) {
                 m.track.push(p);
+            }
+            *row_counts.entry(key).or_default().entry(date).or_insert(0) += 1;
+        }
+        // Seed the per-date jsonl counters from the rows when latest.json lacked them.
+        for (key, counts) in row_counts {
+            if let Some(m) = self.members.get_mut(&key) {
+                for (d, c) in counts {
+                    let e = m.day_counts.entry(d).or_insert(0);
+                    *e = (*e).max(c);
+                }
             }
         }
         for m in self.members.values_mut() {
@@ -673,12 +706,41 @@ mod tests {
     }
 
     #[test]
+    fn merge_on_fresh_store_restores_todays_track() {
+        let mut s = LocationStore::new();
+        s.merge(
+            LatestFile::default(),
+            vec![("x".into(), fix(1, NOW - 2000)), ("x".into(), fix(2, NOW - 1000))],
+            NOW,
+        );
+        assert_eq!(s.members(&none(), 0)[0].track.len(), 2);
+        assert_eq!(s.export().members[0].day_counts.values().sum::<u32>(), 2);
+    }
+
+    #[test]
+    fn jsonl_cap_2000_per_date_but_memory_keeps_newest() {
+        let mut s = LocationStore::new();
+        let mut accepted = 0;
+        for k in 0..42u64 {
+            let batch: Vec<_> = (0..50)
+                .map(|i| { let q = k * 50 + i + 1; fix(q, NOW - 20_000_000 + q as i64) })
+                .collect();
+            let r = s.ingest("a", &batch, None, NOW + 600_000 * (k as i64 / 6));
+            assert_eq!(r.ack, Some(k * 50 + 50));
+            accepted += r.accepted.len();
+        }
+        assert_eq!(accepted, 2000);
+        let t = &s.members(&none(), 0)[0].track;
+        assert_eq!((t.len(), t[0].seq(), t.last().unwrap().seq()), (2000, 101, 2100));
+    }
+
+    #[test]
     fn export_merge_round_trip_keeps_newer_side() {
         let mut a = LocationStore::new();
         a.ingest("x", &[fix(7, NOW - 1000)], None, NOW - 1000);
         let mut b = LocationStore::new();
         b.ingest("x", &[fix(3, NOW)], None, NOW);
-        b.merge(a.export(), vec![("x".into(), fix(7, NOW - 1000))]);
+        b.merge(a.export(), vec![("x".into(), fix(7, NOW - 1000))], NOW);
         let m = &b.members(&none(), 0)[0];
         assert_eq!((m.track.len(), m.track.last().unwrap().seq()), (2, 3));
         assert_eq!(b.export().members[0].last_seq, 7);
