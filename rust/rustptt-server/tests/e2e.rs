@@ -186,7 +186,7 @@ async fn superuser_manages_channels_and_users_and_state_persists() {
     // Restart on the same data dir: 團隊2 is still there, removed channels are gone,
     // and the certificate is unchanged.
     let srv2 = start(test_config(dir.path())).await;
-    let mut c = logged_in(srv2.addr, "Carol").await;
+    let c = logged_in(srv2.addr, "Carol").await;
     let names: Vec<String> = c
         .login
         .iter()
