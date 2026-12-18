@@ -9,6 +9,7 @@ pub mod location;
 #[cfg(feature = "denoise")]
 pub mod denoise;
 pub mod net;
+pub mod ota;
 pub mod proto;
 pub mod server;
 pub mod state;

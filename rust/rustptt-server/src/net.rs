@@ -130,12 +130,15 @@ async fn sweep_loop(server: Arc<Server>, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // First tick fires at once: prune at startup, then hourly.
     let mut prune = tokio::time::interval(Duration::from_secs(3600));
+    let mut ticks = 0u64;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
                 server.sweep_timeouts();
                 server.location_tick(loc_io::now_ms());
+                server.ota_tick(ticks);
+                ticks += 1;
             }
             _ = prune.tick() => server.loc_writer.prune(loc_io::now_ms()),
         }

@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
 use crate::loc_io::{LocDir, LocWriter};
 use crate::location::LocationStore;
+use crate::ota::{self, OtaStore};
 use crate::proto::{frame, mp, perm, tunnel_frame, MsgType};
 use crate::state::{ChannelRecord, PasswordHash, State, Store};
 use crate::voice;
@@ -52,6 +53,8 @@ pub struct Client {
     tx: mpsc::Sender<Out>,
     bulk: Arc<Semaphore>,
     pub cancel: CancellationToken,
+    /// The running OTA download, if any (one per connection).
+    ota_task: Mutex<Option<tokio::task::AbortHandle>>,
     pub crypt: Mutex<CryptState>,
     pub udp_addr: Mutex<Option<SocketAddr>>,
     /// Deliver voice over UDP (true) or the TCP tunnel (false).
@@ -70,6 +73,7 @@ impl Client {
             tx,
             bulk: Arc::new(Semaphore::new(BULK_PERMITS)),
             cancel: CancellationToken::new(),
+            ota_task: Mutex::new(None),
             crypt: Mutex::new(CryptState::new_random()),
             udp_addr: Mutex::new(None),
             udp_active: AtomicBool::new(false),
@@ -101,6 +105,20 @@ impl Client {
             biased;
             _ = self.cancel.cancelled() => None,
             r = f => Some(r),
+        }
+    }
+
+    /// Makes `handle` the connection's OTA download, aborting the previous one.
+    pub fn set_ota_task(&self, handle: tokio::task::AbortHandle) {
+        let old = self.ota_task.lock().unwrap_or_else(PoisonError::into_inner).replace(handle);
+        if let Some(old) = old {
+            old.abort();
+        }
+    }
+
+    pub fn abort_ota(&self) {
+        if let Some(old) = self.ota_task.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            old.abort();
         }
     }
 
@@ -312,6 +330,9 @@ pub struct Server {
     pub locations: Arc<Mutex<LocationStore>>,
     /// Writes locations to disk on its own thread; every call except the flush never blocks.
     pub loc_writer: LocWriter,
+    /// The APK on offer; shared by `CHECK`/`GET` and the periodic check.
+    pub ota: Arc<OtaStore>,
+    ota_checking: Arc<AtomicBool>,
     /// Coalesces location `UPDATE`s to one per member per second. Never held with world.
     pending_updates: Mutex<PendingUpdates>,
     /// When the last accepted `LOCATE_NOW` went out (one server-wide cooldown).
@@ -335,6 +356,7 @@ impl Server {
             .collect();
         let locations = Arc::new(Mutex::new(LocationStore::new()));
         let loc_writer = LocWriter::spawn(loc_dir, locations.clone());
+        let ota_dir = cfg.ota_dir.clone();
         Ok(Self {
             cfg,
             epoch: Instant::now(),
@@ -344,6 +366,8 @@ impl Server {
             udp_map: Mutex::new(HashMap::new()),
             locations,
             loc_writer,
+            ota: Arc::new(OtaStore::new(ota_dir)),
+            ota_checking: Arc::new(AtomicBool::new(false)),
             pending_updates: Mutex::new(PendingUpdates::default()),
             last_locate_now: Mutex::new(None),
             #[cfg(feature = "denoise")]
@@ -394,6 +418,7 @@ impl Server {
 
     /// Removes a connection (idempotent; only removes the exact handle given).
     pub fn unregister(&self, client: &Arc<Client>, reason: &str) {
+        client.abort_ota();
         let mut w = self.world.lock().unwrap();
         let Some(conn) = w.conns.get(&client.session) else { return };
         if !Arc::ptr_eq(&conn.client, client) {
@@ -684,6 +709,10 @@ impl Server {
                 Ok(m) => self.location_request(client, m),
                 Err(_) => debug!(session = client.session, "undecodable RustpttLocation ignored"),
             },
+            MsgType::RustpttOta => match mp::RustpttOta::decode(body) {
+                Ok(m) => self.ota_request(client, m),
+                Err(_) => debug!(session = client.session, "undecodable RustpttOta ignored"),
+            },
             MsgType::PermissionQuery => {
                 let Ok(m) = mp::PermissionQuery::decode(body) else { return Flow::Continue };
                 let w = self.world.lock().unwrap();
@@ -698,6 +727,41 @@ impl Server {
             _ => {}
         }
         Flow::Continue
+    }
+
+    /// `CHECK` and `GET` from radios and phones; everything else (and stock clients) is ignored.
+    fn ota_request(&self, client: &Arc<Client>, m: mp::RustpttOta) {
+        use mp::rustptt_ota::Kind;
+        let kind = m.kind.and_then(|k| Kind::try_from(k).ok()).unwrap_or(Kind::Unspecified);
+        if !matches!(kind, Kind::Check | Kind::Get) {
+            return;
+        }
+        let role = self.world.lock().unwrap().user(client.session).map_or(0, |u| u.role);
+        if role != 1 && role != 2 {
+            debug!(session = client.session, role, ?kind, "RustpttOta from a stock client ignored");
+            return;
+        }
+        let (store, c) = (self.ota.clone(), client.clone());
+        if kind == Kind::Check {
+            tokio::spawn(ota::answer_check(store, c));
+        } else {
+            let task = tokio::spawn(ota::answer_get(store, c, m.sha256.unwrap_or_default(), m.offset.unwrap_or(0)));
+            client.set_ota_task(task.abort_handle());
+        }
+    }
+
+    /// Called from the 1 s tick: every 30 s looks at the OTA files (stat only unless they
+    /// changed), so a new APK is verified and announced without waiting for a `CHECK`.
+    pub fn ota_tick(&self, tick: u64) {
+        if !tick.is_multiple_of(30) || self.ota_checking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ota = self.ota.clone();
+        let flag = self.ota_checking.clone();
+        tokio::spawn(async move {
+            ota.current().await;
+            flag.store(false, Ordering::Release);
+        });
     }
 
     fn user_state(&self, client: &Arc<Client>, m: mp::UserState) {
