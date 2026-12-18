@@ -376,7 +376,7 @@ impl Server {
         }
         let conn = w.conns.remove(&client.session).unwrap();
         self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, client));
-        let offline = match conn.phase {
+        let offline_name = match conn.phase {
             Phase::Authed(u) => {
                 info!(session = client.session, name = %u.name, "disconnected: {reason}");
                 self.forget_speaker(client.session);
@@ -384,8 +384,7 @@ impl Server {
                     MsgType::UserRemove,
                     &mp::UserRemove { session: client.session, ..Default::default() },
                 ));
-                // world -> locations is the allowed order.
-                self.locations().member(&u.name, 0)
+                Some(u.name)
             }
             Phase::Probe => {
                 info!(session = client.session, peer = %client.peer, "keepalive probe closed: {reason}");
@@ -396,7 +395,8 @@ impl Server {
                 None
             }
         };
-        drop(w); // publish takes world itself
+        drop(w); // never hold world while waiting for locations; publish takes world itself
+        let offline = offline_name.and_then(|name| self.locations().member(&name, 0));
         if let Some(member) = offline {
             self.publish(member);
         }
@@ -582,9 +582,10 @@ impl Server {
             },
         ));
         info!(session = client.session, name = %name, peer = %client.peer, admin = is_su, "authenticated");
-        // world -> locations is the allowed order; publish takes world itself, so release first.
-        let online = self.locations().member(&name, client.session);
+        // Release world before locking locations (a SUBSCRIBE may hold it while cloning the
+        // store) and before publish, which takes world itself.
         drop(w);
+        let online = self.locations().member(&name, client.session);
         if let Some(member) = online {
             self.publish(member);
         }
