@@ -157,7 +157,10 @@ check_disk_has_marker() {
   disk_tmp_mnt=$(mktemp -d /run/rustptt-disk-check.XXXXXX)
   mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" "$disk_tmp_mnt" \
     || die "cannot mount $dev read-only to look for the $LOC_MARKER marker. Nothing was changed."
-  [ ! -s "$disk_tmp_mnt/$LOC_MARKER" ] || ok=1
+  # A regular file, never a symlink (-f and -s follow symlinks, so -L is checked too).
+  if [ -f "$disk_tmp_mnt/$LOC_MARKER" ] && [ ! -L "$disk_tmp_mnt/$LOC_MARKER" ] && [ -s "$disk_tmp_mnt/$LOC_MARKER" ]; then
+    ok=1
+  fi
   umount "$disk_tmp_mnt"
   cleanup_disk_tmp_mnt
   [ "$ok" -eq 1 ] || die "$dev has an ext4 filesystem without the $LOC_MARKER marker: not a RustPTT location disk (or one set up by hand). Refusing to use it. Nothing was changed."
@@ -300,16 +303,17 @@ fi
 # --- Data disk. Order: stop the service, format (only a disk found blank above), mount, then
 # import --state below, then start.
 if [ -n "$disk_dev" ]; then
-  if [ "$disk_format" -eq 1 ]; then
-    # Once more right before mkfs, in case anything changed since the checks.
-    check_disk_unused "$disk_dev"
-    [ -z "$(disk_signatures "$disk_dev")" ] || die "$disk_dev is no longer blank; not formatting it."
-  fi
   systemctl stop rustptt-server 2>/dev/null || true
   svc_stopped=1
   if [ "$disk_format" -eq 1 ]; then
+    # Once more after the stop (which can take a while) and right before mkfs, in case anything
+    # changed since the checks. A refusal here starts the server again (on_exit).
+    check_disk_unused "$disk_dev"
+    [ -z "$(disk_signatures "$disk_dev")" ] || die "$disk_dev is no longer blank; not formatting it."
     step "formatting $disk_dev (ext4, label rustptt-loc)"
-    # No -F: mkfs.ext4 must keep its own safety checks; stdin is closed so it can't be told "y".
+    # mkfs.ext4 does not protect us: it asks before overwriting an existing filesystem only when
+    # stdin and stdout are both terminals, and stdin is /dev/null here, so it would format
+    # anything. The blank-disk probe just above is the guard. (No -F, and it can't be told "y".)
     mkfs.ext4 -q -L rustptt-loc "$disk_dev" </dev/null
     disk_tmp_mnt=$(mktemp -d /run/rustptt-disk-new.XXXXXX)
     mount -t ext4 "$disk_dev" "$disk_tmp_mnt"
@@ -360,8 +364,12 @@ if [ -f "$LOC_UUID_FILE" ]; then
   if [ -n "$disk_dev" ]; then
     step "mounting $disk_dev on $LOC_MNT"
     mount "$LOC_MNT"
-    [ "$(findmnt -n -o SOURCE "$LOC_MNT")" = "$disk_dev" ] || die "$LOC_MNT is not $disk_dev after mounting"
-    [ -s "$LOC_MNT/$LOC_MARKER" ] || { umount "$LOC_MNT"; die "$LOC_MARKER marker missing on $disk_dev"; }
+    [ "$(findmnt -n -o SOURCE "$LOC_MNT")" = "$disk_dev" ] || { umount "$LOC_MNT"; die "$LOC_MNT is not $disk_dev after mounting"; }
+    # A regular file, never a symlink: the chown/chmod below must not follow one off the disk.
+    if [ ! -f "$LOC_MNT/$LOC_MARKER" ] || [ -L "$LOC_MNT/$LOC_MARKER" ] || [ ! -s "$LOC_MNT/$LOC_MARKER" ]; then
+      umount "$LOC_MNT"
+      die "$LOC_MARKER marker missing or not a regular file on $disk_dev"
+    fi
     # The rustptt user ID can differ on a new instance; give the files to this one.
     chown "$SVC_USER:$SVC_USER" "$LOC_MNT"
     chmod 0700 "$LOC_MNT"
