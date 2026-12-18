@@ -121,7 +121,7 @@ else
 	else
 		set_config "database" "${DATA_DIR}/mumble-server.sqlite" true
 	fi
-	set_config "timeout" 300 true
+	set_config "timeout" 600 true
 	set_config "port" 64738 true
 	set_config "users" 100 true
 fi
