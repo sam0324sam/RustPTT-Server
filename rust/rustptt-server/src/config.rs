@@ -28,6 +28,10 @@ pub struct Config {
     pub denoise: bool,
     /// Denoise worker threads (`RUSTPTT_DENOISE_WORKERS`); 0 = CPU count clamped to 2..=16.
     pub denoise_workers: usize,
+    /// Minimum gap between two "locate now" broadcasts. Fixed, not read from the environment.
+    pub locate_now_cooldown: Duration,
+    /// Directory for location track files (`RUSTPTT_LOCATION_DIR`); `None` disables persistence.
+    pub location_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -47,6 +51,8 @@ impl Default for Config {
             allow_ping: true,
             denoise: true,
             denoise_workers: 0,
+            locate_now_cooldown: Duration::from_secs(60),
+            location_dir: None,
         }
     }
 }
@@ -91,6 +97,8 @@ impl Config {
                 cfg.superuser_password = Some(v).filter(|s| !s.is_empty());
             } else if k == "RUSTPTT_DATA_DIR" {
                 cfg.data_dir = PathBuf::from(v);
+            } else if k == "RUSTPTT_LOCATION_DIR" {
+                cfg.location_dir = Some(PathBuf::from(v)).filter(|p| !p.as_os_str().is_empty());
             } else if k == "RUSTPTT_DENOISE_ENABLED" {
                 cfg.denoise = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
             } else if k == "RUSTPTT_DENOISE_WORKERS" {
@@ -123,5 +131,14 @@ mod tests {
         assert_eq!(cfg.bandwidth, 72000);
         assert_eq!(cfg.superuser_password.as_deref(), Some("pw"));
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn location_settings() {
+        let cfg = Config::from_vars([("RUSTPTT_LOCATION_DIR".into(), "/mnt/loc".into())]).unwrap();
+        assert_eq!(cfg.location_dir, Some(PathBuf::from("/mnt/loc")));
+        let cfg = Config::from_vars([]).unwrap();
+        assert_eq!(cfg.location_dir, None);
+        assert_eq!(cfg.locate_now_cooldown, Duration::from_secs(60));
     }
 }

@@ -43,6 +43,9 @@ message Authenticate {
 	optional bool opus = 5 [default = false];
 	// 0 = REGULAR, 1 = BOT
 	optional int32 client_type = 6 [default = 0];
+
+	// RustPTT extension: device role. 0 = undeclared (stock client), 1 = radio, 2 = phone.
+	optional uint32 rustptt_role = 100;
 }
 
 // Sent by the client to notify the server that the client is still alive.
@@ -78,6 +81,12 @@ message Ping {
 	optional bool rustptt_probe = 100;
 	// RustPTT extension: server inactivity timeout in seconds, sent in probe replies.
 	optional uint32 rustptt_timeout_s = 101;
+	// RustPTT extension: location fixes carried by this heartbeat (unacknowledged, in order).
+	repeated RustpttFix rustptt_fixes = 102;
+	// RustPTT extension: latest device health snapshot.
+	optional RustpttHealth rustptt_health = 103;
+	// RustPTT extension (server reply): highest fix seq accepted; the client drops its queue up to it.
+	optional uint64 rustptt_fix_ack = 104;
 }
 
 // Sent by the server when it rejects the user connection.
@@ -643,4 +652,75 @@ message PluginDataTransmission {
 	// The ID of the sent data. This will be used by plugins to check whether they will
 	// process it or not
 	optional string dataID = 4;
+}
+
+// RustPTT extension: one location fix.
+message RustpttFix {
+	// Monotonic, persisted so it never repeats across device reboots.
+	optional uint64 seq = 1;
+	// Original fix time (UTC epoch ms, Location.getTime()); never the queue or send time.
+	optional int64 time_ms = 2;
+	// WGS-84 latitude x 1e7.
+	optional sint32 lat_e7 = 3;
+	// WGS-84 longitude x 1e7.
+	optional sint32 lon_e7 = 4;
+	// Horizontal accuracy in decimetres.
+	optional uint32 acc_dm = 5;
+	// Altitude in metres.
+	optional sint32 alt_m = 6;
+	// 0 = GPS, 1 = coarse GPS, 2 = last known, 3 = Wi-Fi stationary.
+	optional uint32 source = 7;
+}
+
+// RustPTT extension: device health snapshot.
+message RustpttHealth {
+	optional uint32 battery_pct = 1;
+	optional bool charging = 2;
+	optional uint32 uptime_s = 3;
+	optional uint32 ptt_latency_ms = 4;
+	optional bool using_udp = 5;
+	optional uint32 tcp_rtt_ms = 6;
+	optional uint32 udp_rtt_ms = 7;
+	// Reconnect count (mirrors the client TelemetryStore metric).
+	optional uint32 reconnects = 8;
+	// Current heartbeat interval in seconds, so the phone can tell when a radio went quiet.
+	optional uint32 heartbeat_s = 9;
+}
+
+// RustPTT extension (TCP message type 100): location subscription and updates.
+message RustpttLocation {
+	enum Kind {
+		// Unset or unknown value (proto2 default); always ignored.
+		KIND_UNSPECIFIED = 0;
+		// Phone -> server: start subscribing (map screen opened).
+		SUBSCRIBE = 1;
+		// Phone -> server: stop subscribing (map screen closed).
+		UNSUBSCRIBE = 2;
+		// Phone -> server: ask every reporter to report right now.
+		LOCATE_NOW = 3;
+		// Server -> phone: everyone's latest state plus today's track (sent on subscribe, may be split).
+		SNAPSHOT = 4;
+		// Server -> phone: a member has a new fix or state.
+		UPDATE = 5;
+		// Server -> reporter: locate immediately and send a heartbeat.
+		REPORT_NOW = 6;
+	}
+	optional Kind kind = 1;
+	repeated RustpttMember members = 2;
+	// SUBSCRIBE: newest time_ms the phone already has; the server only sends newer track points.
+	optional int64 since_ms = 3;
+	// SNAPSHOT: more SNAPSHOT batches follow.
+	optional bool more = 4;
+}
+
+// RustPTT extension: one member's location and health.
+message RustpttMember {
+	optional string name = 1;
+	// 0 = currently offline.
+	optional uint32 session = 2;
+	// Time of the last heartbeat.
+	optional int64 last_seen_ms = 3;
+	// SNAPSHOT: all of today; UPDATE: the newly added points.
+	repeated RustpttFix track = 4;
+	optional RustpttHealth health = 5;
 }

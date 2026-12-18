@@ -42,6 +42,8 @@ pub enum MsgType {
     ServerConfig = 24,
     SuggestConfig = 25,
     PluginDataTransmission = 26,
+    /// RustPTT extension: location subscription and updates.
+    RustpttLocation = 100,
 }
 
 impl MsgType {
@@ -75,6 +77,7 @@ impl MsgType {
             24 => ServerConfig,
             25 => SuggestConfig,
             26 => PluginDataTransmission,
+            100 => RustpttLocation,
             _ => return None,
         })
     }
@@ -120,4 +123,23 @@ pub mod perm {
     pub const USER: u32 = TRAVERSE | ENTER | SPEAK | WHISPER | TEXT_MESSAGE;
     /// SuperUser: everything this server implements.
     pub const ADMIN: u32 = USER | WRITE | MUTE_DEAFEN | MOVE | MAKE_CHANNEL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    #[test]
+    fn rustptt_location_type_id_is_100() {
+        assert_eq!(MsgType::from_u16(100), Some(MsgType::RustpttLocation));
+        let f = frame(MsgType::RustpttLocation, &mp::RustpttLocation {
+            kind: Some(mp::rustptt_location::Kind::LocateNow as i32), ..Default::default() });
+        assert_eq!(u16::from_be_bytes([f[0], f[1]]), 100);
+        assert_eq!(mp::rustptt_location::Kind::Unspecified as i32, 0);
+        assert_eq!(mp::rustptt_location::Kind::ReportNow as i32, 6);
+        let p = mp::Ping { rustptt_fix_ack: Some(7), rustptt_fixes: vec![mp::RustpttFix { seq: Some(7), ..Default::default() }], ..Default::default() };
+        let back = mp::Ping::decode(p.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((back.rustptt_fix_ack, back.rustptt_fixes[0].seq), (Some(7), Some(7)));
+    }
 }
