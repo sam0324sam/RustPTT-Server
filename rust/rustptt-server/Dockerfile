@@ -19,8 +19,8 @@ COPY src/Mumble.proto src/Mumble.proto
 COPY rust/rustptt-denoise rust/rustptt-denoise
 COPY rust/rustptt-server rust/rustptt-server
 WORKDIR /src/rust/rustptt-server
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/rust/rustptt-server/target,id=rs-target-$TARGETARCH \
     case "$TARGETARCH" in arm64) T=aarch64-unknown-linux-gnu ;; *) T=x86_64-unknown-linux-gnu ;; esac \
     && cargo build --release --locked --features denoise --target "$T" \
