@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod crypt;
+pub mod loc_io;
 pub mod location;
 #[cfg(feature = "denoise")]
 pub mod denoise;

@@ -30,7 +30,10 @@ pub struct Config {
     pub denoise_workers: usize,
     /// Minimum gap between two "locate now" broadcasts. Fixed, not read from the environment.
     pub locate_now_cooldown: Duration,
-    /// Directory for location track files (`RUSTPTT_LOCATION_DIR`); `None` disables persistence.
+    /// Directory for location track files (`RUSTPTT_LOCATION_DIR`, e.g. a separate data disk);
+    /// written only while its `.rustptt-locations` marker exists, which the server never creates.
+    /// `None` (unset or empty) means `<data_dir>/locations`, where the server creates the
+    /// directory and the marker itself.
     pub location_dir: Option<PathBuf>,
 }
 
@@ -138,6 +141,8 @@ mod tests {
         let cfg = Config::from_vars([("RUSTPTT_LOCATION_DIR".into(), "/mnt/loc".into())]).unwrap();
         assert_eq!(cfg.location_dir, Some(PathBuf::from("/mnt/loc")));
         let cfg = Config::from_vars([]).unwrap();
+        assert_eq!(cfg.location_dir, None);
+        let cfg = Config::from_vars([("RUSTPTT_LOCATION_DIR".into(), "".into())]).unwrap();
         assert_eq!(cfg.location_dir, None);
         assert_eq!(cfg.locate_now_cooldown, Duration::from_secs(60));
     }

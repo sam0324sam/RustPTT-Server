@@ -395,6 +395,15 @@ impl LocationStore {
         })
     }
 
+    /// Forget members not heard from since `before_ms` (last report and last fix both older);
+    /// returns how many were removed. The fix time counts too, so a member restored only from
+    /// jsonl rows (no `last_seen_ms`) is not dropped while its points are recent.
+    pub fn remove_stale(&mut self, before_ms: i64) -> usize {
+        let n = self.members.len();
+        self.members.retain(|_, m| m.last_seen_ms.max(m.last_time_ms) >= before_ms);
+        n - self.members.len()
+    }
+
     /// Snapshot of the last-known state, for `latest.json`.
     pub fn export(&self) -> LatestFile {
         LatestFile {
@@ -578,6 +587,17 @@ mod tests {
         assert_eq!(utc8_date(1_797_523_200_000), "2026-12-18");
         assert_eq!(utc8_date(1_797_523_199_999), "2026-12-17");
         assert_eq!(utc8_date(0), "1970-01-01");
+    }
+
+    #[test]
+    fn remove_stale_drops_members_not_seen_since() {
+        let mut s = LocationStore::new();
+        s.ingest("Gone", &[fix(1, NOW - 15 * 86_400_000)], None, NOW - 15 * 86_400_000);
+        s.ingest("Here", &[fix(1, NOW - 1_000)], None, NOW);
+        assert_eq!(s.remove_stale(NOW - 14 * 86_400_000), 1);
+        let keys: Vec<String> = s.export().members.into_iter().map(|m| m.key).collect();
+        assert_eq!(keys, vec!["here".to_string()]);
+        assert_eq!(s.remove_stale(NOW - 14 * 86_400_000), 0);
     }
 
     #[test]
