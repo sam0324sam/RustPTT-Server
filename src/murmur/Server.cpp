@@ -1943,6 +1943,7 @@ void Server::connectionClosed(QAbstractSocket::SocketError err, const QString &r
 		rustptt_denoise_remove_session(u->uiSession);
 #endif
 		m_pendingConnections.erase(u);
+		m_rustPttProbes.erase(u);
 		removeHostUser(u);
 
 		quint16 port = (u->saiUdpAddress.ss_family == AF_INET6)
@@ -2120,6 +2121,12 @@ void Server::checkTimeout() {
 		}
 	}
 	qrwlVoiceThread.unlock();
+	for (ServerUser *u : m_rustPttProbes) {
+		if (u->activityTime() > (iTimeout * 1000)) {
+			log(u, "Keepalive probe timeout");
+			qlClose.append(u);
+		}
+	}
 	for (ServerUser *u : qlClose) {
 		u->rejectConnection(true);
 	}

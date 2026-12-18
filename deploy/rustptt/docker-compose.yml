@@ -13,9 +13,10 @@ services:
     env_file:
       - .env
     environment:
-      # RustPTT cellular TCP standby pings every 120s; 2 missed pings = 240s < 300s.
-      # Must stay >= 250. Stock Mumble default is 30, the old NAS profile used 75.
-      MUMBLE_CONFIG_TIMEOUT: "300"
+      # RustPTT cellular TCP standby learns its keepalive per carrier, capped at
+      # (timeout - 30) / 2 = 285s here. Must stay >= 270 (120s base, 2 missed pings).
+      # Stock Mumble default is 30, the old NAS profile used 75.
+      MUMBLE_CONFIG_TIMEOUT: "600"
       # Server-side DeepFilterNet3 denoise (set to "false" to forward voice untouched).
       RUSTPTT_DENOISE_ENABLED: "true"
     volumes:

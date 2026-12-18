@@ -275,6 +275,13 @@ public:
 	/// no qrwlVoiceThread lock.
 	std::unordered_set< ServerUser * > m_pendingConnections;
 
+	/// RustPTT keepalive probe connections (see MumbleProto::Ping::rustptt_probe). They never
+	/// authenticate, are exempt from the handshake timeout and are swept by checkTimeout() once
+	/// idle for longer than iTimeout. Main thread only, like m_pendingConnections.
+	std::unordered_set< ServerUser * > m_rustPttProbes;
+	static constexpr std::size_t RUSTPTT_MAX_PROBES        = 64;
+	static constexpr std::size_t RUSTPTT_MAX_PROBES_PER_IP = 4;
+
 #ifdef Q_OS_UNIX
 	int aiNotify[2];
 	QList< int > qlUdpSocket;

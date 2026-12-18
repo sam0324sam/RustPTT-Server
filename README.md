@@ -20,7 +20,8 @@
 | **冷啟動** | — | 開機預先建好 4 組 DeepFilterNet3 模型（建一組約 930 ms），第一位發話者不用等 |
 | **封包順序防護** | 照收照轉 | 重複或過期的封包直接丟棄，不送給收聽者；超過 1.5 秒沒收到封包視為新的一段話，重置降噪狀態 |
 | **每段話的狀態重置** | — | 每段話結束（收到 Opus 結尾旗標）就把降噪模型還原成全新狀態，避免上一段話的聲音殘留到下一段（見下方〈已知上游問題〉） |
-| **閒置逾時 `timeout`** | 預設 30 秒 | 預設 **300 秒**：RustPTT 在 4G 下改走 TCP 待機、每 120 秒才送一次心跳，以減少 4G 數據機被喚醒的次數 |
+| **閒置逾時 `timeout`** | 預設 30 秒 | 預設 **600 秒**：RustPTT 在 4G 下改走 TCP 待機，心跳從 120 秒起依電信自動學習、最長 285 秒（= (600 − 30) / 2），以減少 4G 數據機被喚醒的次數 |
+| **心跳探測連線** | 未登入的連線送 Ping 會被忽略，10 秒後因握手逾時斷線 | 帶 `rustptt_probe` 旗標的 Ping 可保持一條**不登入、不進頻道**的探測連線，伺服器回覆並告知自己的 `timeout`；用戶端藉此在不影響主連線的情況下測出電信 NAT 能撐多久。全伺服器最多 64 條、每個 IP 最多 4 條，閒置超過 `timeout` 一樣會被清掉 |
 | **4G 待機喚醒** | 收到 UDP Ping 不改變語音通道 | 已驗證的 UDP Ping 會把該使用者的語音通道切回 UDP，讓從 TCP 待機醒來的手機按下 PTT 就能立刻走 UDP |
 | **Docker 映像檔** | `mumblevoip/mumble-server` | `ghcr.io/sam0324sam/rustptt-server`：可直接取代官方映像檔（同樣的 `/data` 與 `MUMBLE_CONFIG_*` 環境變數），內建 UDP 健康檢查；提供 `latest`（一般 x86-64，相容無 AVX 的 CPU）與 `avx2` 兩種版本 |
 
@@ -78,7 +79,7 @@ services:
     environment:
       - TZ=Asia/Taipei
       - MUMBLE_SUPERUSER_PASSWORD=change-me     # 請改掉，或改放在 .env
-      - MUMBLE_CONFIG_TIMEOUT=300               # RustPTT 4G TCP 待機需要 >= 250
+      - MUMBLE_CONFIG_TIMEOUT=600               # RustPTT 4G 心跳上限 = (timeout − 30) / 2；需 >= 270
       - RUSTPTT_DENOISE_ENABLED=true
     volumes:
       - ./data:/data

@@ -2151,6 +2151,40 @@ void Server::msgQueryUsers(ServerUser *uSource, MumbleProto::QueryUsers &msg) {
 void Server::msgPing(ServerUser *uSource, MumbleProto::Ping &msg) {
 	ZoneScoped;
 
+	if (uSource->sState != ServerUser::Authenticated && uSource->sState != ServerUser::Rejected
+		&& msg.rustptt_probe()) {
+		// RustPTT keepalive probe: an unauthenticated side connection that only echoes pings.
+		if (m_rustPttProbes.find(uSource) == m_rustPttProbes.end()) {
+			std::size_t sameHost = 0;
+			for (const ServerUser *p : m_rustPttProbes) {
+				if (p->haAddress == uSource->haAddress) {
+					++sameHost;
+				}
+			}
+			if (m_rustPttProbes.size() >= RUSTPTT_MAX_PROBES || sameHost >= RUSTPTT_MAX_PROBES_PER_IP) {
+				log(uSource, "Rejecting keepalive probe (probe limit reached)");
+				uSource->rejectConnection();
+				return;
+			}
+			m_rustPttProbes.insert(uSource);
+			m_pendingConnections.erase(uSource);
+			log(uSource, "Keepalive probe connection");
+		}
+		// checkTimeout() sweeps idle probes; its timer otherwise only runs while users are authenticated.
+		if (!qtTimeout->isActive()) {
+			qtTimeout->start(15500);
+		}
+		uSource->resetActivityTime();
+
+		quint64 ts = msg.timestamp();
+		msg.Clear();
+		msg.set_timestamp(ts);
+		msg.set_rustptt_probe(true);
+		msg.set_rustptt_timeout_s(static_cast< quint32 >(iTimeout));
+		sendMessage(uSource, msg);
+		return;
+	}
+
 	MSG_SETUP_NO_UNIDLE(ServerUser::Authenticated);
 
 	QMutexLocker l(&uSource->qmCrypt);
