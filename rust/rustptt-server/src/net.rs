@@ -168,17 +168,20 @@ async fn connection(server: Arc<Server>, acceptor: TlsAcceptor, stream: TcpStrea
 
     let writer = tokio::spawn(async move {
         while let Some(out) = rx.recv().await {
-            match out {
-                Out::Frame(f) => {
-                    if wr.write_all(&f).await.is_err() {
-                        break;
-                    }
-                    // Flush once the queue is drained, so bursts become one TLS write.
-                    if rx.is_empty() && wr.flush().await.is_err() {
-                        break;
-                    }
-                }
+            let (f, permit) = match out {
+                Out::Frame(f) => (f, None),
+                Out::Bulk(f, permit) => (f, Some(permit)),
                 Out::Close => break,
+            };
+            let written = wr.write_all(&f).await;
+            // A bulk frame's permit is released once it is written, which lets the next one in.
+            drop(permit);
+            if written.is_err() {
+                break;
+            }
+            // Flush once the queue is drained, so bursts become one TLS write.
+            if rx.is_empty() && wr.flush().await.is_err() {
+                break;
             }
         }
         let _ = wr.flush().await;

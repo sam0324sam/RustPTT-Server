@@ -44,6 +44,10 @@ pub enum MsgType {
     PluginDataTransmission = 26,
     /// RustPTT extension: location subscription and updates.
     RustpttLocation = 100,
+    /// RustPTT extension: APK update (OTA).
+    RustpttOta = 101,
+    /// RustPTT extension: log upload.
+    RustpttLog = 102,
 }
 
 impl MsgType {
@@ -78,6 +82,8 @@ impl MsgType {
             25 => SuggestConfig,
             26 => PluginDataTransmission,
             100 => RustpttLocation,
+            101 => RustpttOta,
+            102 => RustpttLog,
             _ => return None,
         })
     }
@@ -141,5 +147,41 @@ mod tests {
         let p = mp::Ping { rustptt_fix_ack: Some(7), rustptt_fixes: vec![mp::RustpttFix { seq: Some(7), ..Default::default() }], ..Default::default() };
         let back = mp::Ping::decode(p.encode_to_vec().as_slice()).unwrap();
         assert_eq!((back.rustptt_fix_ack, back.rustptt_fixes[0].seq), (Some(7), Some(7)));
+    }
+
+    #[test]
+    fn rustptt_ota_and_log_type_ids() {
+        assert_eq!(MsgType::from_u16(101), Some(MsgType::RustpttOta));
+        assert_eq!(MsgType::from_u16(102), Some(MsgType::RustpttLog));
+        assert_eq!(MsgType::from_u16(103), None);
+        let f = frame(MsgType::RustpttOta, &mp::RustpttOta::default());
+        assert_eq!(u16::from_be_bytes([f[0], f[1]]), 101);
+        let f = frame(MsgType::RustpttLog, &mp::RustpttLog::default());
+        assert_eq!(u16::from_be_bytes([f[0], f[1]]), 102);
+        assert_eq!(mp::rustptt_ota::Kind::Unspecified as i32, 0);
+        assert_eq!(mp::rustptt_log::Kind::Unspecified as i32, 0);
+        assert_eq!(mp::rustptt_ota::Kind::Error as i32, 5);
+        assert_eq!(mp::rustptt_log::Kind::Ack as i32, 3);
+    }
+
+    #[test]
+    fn rustptt_ota_data_round_trips() {
+        let m = mp::RustpttOta {
+            kind: Some(mp::rustptt_ota::Kind::Data as i32),
+            sha256: Some("ab".repeat(32)),
+            offset: Some(262_144),
+            data: Some(vec![7u8; 256 * 1024]),
+            ..Default::default()
+        };
+        let back = mp::RustpttOta::decode(m.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back, m);
+        let l = mp::RustpttLog {
+            kind: Some(mp::rustptt_log::Kind::Upload as i32),
+            reason: Some("crash".into()),
+            data: Some(vec![1, 2, 3]),
+            request_id: Some("0123456789abcdef".into()),
+            ..Default::default()
+        };
+        assert_eq!(mp::RustpttLog::decode(l.encode_to_vec().as_slice()).unwrap(), l);
     }
 }

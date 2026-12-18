@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -34,8 +34,13 @@ const SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
 /// (it is not reading); voice that does not fit is dropped.
 pub const OUT_QUEUE: usize = 1024;
 
+/// Bulk frames (OTA data) that may sit in one client's queue at the same time.
+pub const BULK_PERMITS: usize = 2;
+
 pub enum Out {
     Frame(Bytes),
+    /// A bulk frame; the writer drops the permit once the frame is written.
+    Bulk(Bytes, OwnedSemaphorePermit),
     Close,
 }
 
@@ -45,6 +50,7 @@ pub struct Client {
     pub peer: SocketAddr,
     pub cert_hash: String,
     tx: mpsc::Sender<Out>,
+    bulk: Arc<Semaphore>,
     pub cancel: CancellationToken,
     pub crypt: Mutex<CryptState>,
     pub udp_addr: Mutex<Option<SocketAddr>>,
@@ -62,6 +68,7 @@ impl Client {
             peer,
             cert_hash,
             tx,
+            bulk: Arc::new(Semaphore::new(BULK_PERMITS)),
             cancel: CancellationToken::new(),
             crypt: Mutex::new(CryptState::new_random()),
             udp_addr: Mutex::new(None),
@@ -76,6 +83,24 @@ impl Client {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(Out::Frame(frame)) {
             warn!(session = self.session, "outgoing queue full, disconnecting");
             self.cancel.cancel();
+        }
+    }
+
+    /// Queues a bulk frame, waiting for room instead of disconnecting a slow client. At most
+    /// `BULK_PERMITS` bulk frames are outstanding (queued or being written) per connection, so
+    /// bulk data never builds a deep queue ahead of voice. Returns false once the connection is
+    /// closed or cancelled.
+    pub async fn send_wait(&self, frame: Bytes) -> bool {
+        let Some(permit) = self.until_cancelled(self.bulk.clone().acquire_owned()).await else { return false };
+        let Ok(permit) = permit else { return false };
+        matches!(self.until_cancelled(self.tx.send(Out::Bulk(frame, permit))).await, Some(Ok(())))
+    }
+
+    async fn until_cancelled<F: std::future::Future>(&self, f: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            r = f => Some(r),
         }
     }
 
@@ -1178,5 +1203,58 @@ mod tests {
         assert_eq!(pts, vec![(1, 100), (2, 200), (3, 300)]);
         assert_eq!((into.name(), into.session(), into.last_seen_ms()), ("Hiyoko", 4, 2_000));
         assert_eq!(into.health, health(80)); // no newer health: keep the last one
+    }
+
+    fn client(cap: usize) -> (Client, mpsc::Receiver<Out>) {
+        let (tx, rx) = mpsc::channel(cap);
+        (Client::new(1, "127.0.0.1:1".parse().unwrap(), String::new(), tx, Instant::now()), rx)
+    }
+
+    #[tokio::test]
+    async fn send_wait_returns_false_when_connection_is_gone() {
+        let (c, rx) = client(4);
+        assert!(c.send_wait(Bytes::from_static(b"a")).await);
+        drop(rx);
+        assert!(!c.send_wait(Bytes::from_static(b"b")).await);
+    }
+
+    #[tokio::test]
+    async fn send_wait_returns_false_when_cancelled_while_waiting() {
+        let (c, _rx) = client(4);
+        assert!(c.send_wait(Bytes::from_static(b"a")).await);
+        assert!(c.send_wait(Bytes::from_static(b"b")).await);
+        let c = Arc::new(c);
+        let c2 = c.clone();
+        let t = tokio::spawn(async move { c2.send_wait(Bytes::from_static(b"c")).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t.is_finished());
+        c.cancel.cancel();
+        assert!(!t.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn at_most_two_bulk_frames_outstanding_and_queue_full_does_not_disconnect() {
+        let (c, mut rx) = client(1);
+        let c = Arc::new(c);
+        assert!(c.send_wait(Bytes::from_static(b"1")).await);
+        let c2 = c.clone();
+        // Queue (capacity 1) is full; the second frame waits for room, not for a permit.
+        let t2 = tokio::spawn(async move { c2.send_wait(Bytes::from_static(b"2")).await });
+        let c3 = c.clone();
+        let t3 = tokio::spawn(async move { c3.send_wait(Bytes::from_static(b"3")).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t2.is_finished() && !t3.is_finished());
+        let Some(Out::Bulk(f, p1)) = rx.recv().await else { panic!("expected a bulk frame") };
+        assert_eq!(&f[..], b"1");
+        // Frame 1's permit is still held (not yet written), so only frame 2 can be queued.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(t2.is_finished() ^ t3.is_finished(), "exactly one more frame fits in the queue");
+        assert_eq!(c.bulk.available_permits(), 0);
+        drop(p1);
+        let Some(Out::Bulk(_, p2)) = rx.recv().await else { panic!("expected a bulk frame") };
+        drop(p2);
+        let Some(Out::Bulk(_, _p3)) = rx.recv().await else { panic!("expected a bulk frame") };
+        assert!(t2.await.unwrap() && t3.await.unwrap());
+        assert!(!c.cancel.is_cancelled(), "a full queue must not disconnect the client");
     }
 }

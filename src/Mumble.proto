@@ -724,3 +724,52 @@ message RustpttMember {
 	repeated RustpttFix track = 4;
 	optional RustpttHealth health = 5;
 }
+
+// RustPTT extension: APK update (OTA). Only roles 1 and 2 are served.
+message RustpttOta {
+	enum Kind {
+		// Ignored.
+		KIND_UNSPECIFIED = 0;
+		// Client -> server: check for an update.
+		CHECK = 1;
+		// Server -> client: the version on offer; size = 0 when none is available.
+		INFO = 2;
+		// Client -> server: send this sha256 version starting at offset.
+		GET = 3;
+		// Server -> client: a chunk of the APK.
+		DATA = 4;
+		// Server -> client: "changed" (the version was replaced, CHECK again) or "unavailable".
+		ERROR = 5;
+	}
+	optional Kind kind = 1;
+	optional uint32 version_code = 2;
+	optional string version_name = 3;
+	// Lowercase hex.
+	optional string sha256 = 4;
+	optional uint64 size = 5;
+	optional uint64 offset = 6;
+	optional bytes data = 7;
+	optional string error = 8;
+}
+
+// RustPTT extension: log upload. Only roles 1 and 2 are served.
+message RustpttLog {
+	enum Kind {
+		// Ignored.
+		KIND_UNSPECIFIED = 0;
+		// Server -> client: please upload your log (remote request).
+		REQUEST = 1;
+		// Client -> server: one gzip log.
+		UPLOAD = 2;
+		// Server -> client: stored (or error).
+		ACK = 3;
+	}
+	optional Kind kind = 1;
+	// crash / manual / remote
+	optional string reason = 2;
+	// gzip
+	optional bytes data = 3;
+	optional string error = 4;
+	// Carried by REQUEST, echoed by UPLOAD.
+	optional string request_id = 5;
+}

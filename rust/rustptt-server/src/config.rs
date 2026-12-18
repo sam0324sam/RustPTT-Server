@@ -35,6 +35,9 @@ pub struct Config {
     /// `None` (unset or empty) means `<data_dir>/locations`, where the server creates the
     /// directory and the marker itself.
     pub location_dir: Option<PathBuf>,
+    /// Directory the server serves APK updates from (`RUSTPTT_OTA_DIR`; unset or empty means
+    /// `<data_dir>/ota`). The server only reads it.
+    pub ota_dir: PathBuf,
 }
 
 impl Default for Config {
@@ -56,6 +59,7 @@ impl Default for Config {
             denoise_workers: 0,
             locate_now_cooldown: Duration::from_secs(60),
             location_dir: None,
+            ota_dir: PathBuf::from("/data/ota"),
         }
     }
 }
@@ -79,6 +83,7 @@ impl Config {
         let mut cfg = Config::default();
         let mut port: u16 = 64738;
         let mut host = String::from("0.0.0.0");
+        let mut ota_dir: Option<PathBuf> = None;
         for (k, v) in vars {
             if let Some(name) = k.strip_prefix("MUMBLE_CONFIG_") {
                 let name = name.replace('_', "").to_ascii_uppercase();
@@ -102,12 +107,15 @@ impl Config {
                 cfg.data_dir = PathBuf::from(v);
             } else if k == "RUSTPTT_LOCATION_DIR" {
                 cfg.location_dir = Some(PathBuf::from(v)).filter(|p| !p.as_os_str().is_empty());
+            } else if k == "RUSTPTT_OTA_DIR" {
+                ota_dir = Some(PathBuf::from(v)).filter(|p| !p.as_os_str().is_empty());
             } else if k == "RUSTPTT_DENOISE_ENABLED" {
                 cfg.denoise = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
             } else if k == "RUSTPTT_DENOISE_WORKERS" {
                 cfg.denoise_workers = v.parse::<usize>()?.min(32);
             }
         }
+        cfg.ota_dir = ota_dir.unwrap_or_else(|| cfg.data_dir.join("ota"));
         cfg.bind = format!("{host}:{port}").parse()?;
         anyhow::ensure!(cfg.timeout >= Duration::from_secs(30), "timeout must be >= 30s");
         Ok(cfg)
@@ -145,5 +153,25 @@ mod tests {
         let cfg = Config::from_vars([("RUSTPTT_LOCATION_DIR".into(), "".into())]).unwrap();
         assert_eq!(cfg.location_dir, None);
         assert_eq!(cfg.locate_now_cooldown, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn ota_dir_defaults_to_data_dir_ota() {
+        let cfg = Config::from_vars([("RUSTPTT_DATA_DIR".into(), "/tmp/x".into())]).unwrap();
+        assert_eq!(cfg.ota_dir, PathBuf::from("/tmp/x").join("ota"));
+        // Order of the variables does not matter.
+        let cfg = Config::from_vars([
+            ("RUSTPTT_OTA_DIR".into(), "/srv/ota".into()),
+            ("RUSTPTT_DATA_DIR".into(), "/tmp/x".into()),
+        ])
+        .unwrap();
+        assert_eq!(cfg.ota_dir, PathBuf::from("/srv/ota"));
+        let cfg = Config::from_vars([
+            ("RUSTPTT_DATA_DIR".into(), "/tmp/x".into()),
+            ("RUSTPTT_OTA_DIR".into(), "".into()),
+        ])
+        .unwrap();
+        assert_eq!(cfg.ota_dir, PathBuf::from("/tmp/x").join("ota"));
+        assert_eq!(Config::from_vars([]).unwrap().ota_dir, PathBuf::from("/data").join("ota"));
     }
 }
