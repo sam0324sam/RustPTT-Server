@@ -22,6 +22,8 @@ pub const SUPERUSER_ID: u32 = 0;
 pub const SUPERUSER_NAME: &str = "SuperUser";
 const MAX_TEXT_LEN: usize = 5000;
 const MAX_NAME_LEN: usize = 100;
+/// Sent to a session replaced by a newer login with the same name (shown on the kicked device).
+const REPLACED_REASON: &str = "此名稱已在其他裝置登入";
 /// Outgoing queue depth per client. Control messages that do not fit disconnect the client
 /// (it is not reading); voice that does not fit is dropped.
 pub const OUT_QUEUE: usize = 1024;
@@ -423,22 +425,22 @@ impl Server {
             }
         }
 
-        // Same name already connected: replace it if it is the same identity (a "ghost" left
-        // behind by a dead network path), otherwise refuse.
+        // Same name already connected: the newer login wins, like commercial PoC radios. The
+        // password was checked above, so this needs no client certificate (radios have none).
+        // It covers ghosts left behind by a dead network path (switching Wi-Fi/4G) and a second
+        // device using the same name; the kicked client is told why so it stops reconnecting.
         let existing = w
             .authed()
             .find(|(c, u)| c.session != client.session && u.name.eq_ignore_ascii_case(&name))
-            .map(|(c, u)| (c.clone(), u.user_id));
-        if let Some((old, old_uid)) = existing {
-            let same_identity = (is_su && old_uid == Some(SUPERUSER_ID))
-                || (!client.cert_hash.is_empty() && old.cert_hash == client.cert_hash);
-            if !same_identity {
-                client.send(reject(RejectType::UsernameInUse, "Username already in use"));
-                return Flow::Close("username in use");
-            }
-            info!(old = old.session, new = client.session, name = %name, "replacing ghost session");
+            .map(|(c, _)| c.clone());
+        if let Some(old) = existing {
+            info!(old = old.session, new = client.session, name = %name, peer = %client.peer, "newer login replaces session");
             w.conns.remove(&old.session);
             self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, &old));
+            old.send(frame(
+                MsgType::UserRemove,
+                &mp::UserRemove { session: old.session, reason: Some(REPLACED_REASON.into()), ..Default::default() },
+            ));
             w.broadcast(&frame(MsgType::UserRemove, &mp::UserRemove { session: old.session, ..Default::default() }));
             old.close();
             old.cancel.cancel();

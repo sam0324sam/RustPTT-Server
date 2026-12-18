@@ -252,27 +252,29 @@ async fn probe_limit_per_ip() {
 }
 
 #[tokio::test]
-async fn same_identity_replaces_ghost_other_identity_is_refused() {
+async fn newer_login_with_same_name_kicks_the_older_one() {
     let dir = tempfile::tempdir().unwrap();
     let srv = start(test_config(dir.path())).await;
-    let id = Identity::new();
     let mut watcher = logged_in(srv.addr, "Watcher").await;
 
-    let mut old = connect_tls(srv.addr, &id).await;
-    old.login("Alice", "").await.unwrap();
+    // Different certificates (radios usually have none): the name alone decides.
+    let mut old = logged_in(srv.addr, "Alice").await;
     let old_session = old.session;
     watcher.expect(MsgType::UserState).await;
 
-    let mut imposter = connect_tls(srv.addr, &Identity::new()).await;
-    let rej = imposter.login("alice", "").await.unwrap_err();
-    assert_eq!(rej.r#type, Some(mp::reject::RejectType::UsernameInUse as i32));
-
-    let mut new = connect_tls(srv.addr, &id).await;
-    new.login("Alice", "").await.unwrap();
+    let new = logged_in(srv.addr, "alice").await;
     assert_ne!(new.session, old_session);
+
+    // The kicked client is told why, so it can stop auto-reconnecting.
+    let kicked: mp::UserRemove = old.expect_msg(MsgType::UserRemove).await;
+    assert_eq!(kicked.session, old_session);
+    assert!(kicked.reason.as_deref().is_some_and(|r| !r.is_empty()));
+    assert!(old.expect_closed().await);
+
     let gone: mp::UserRemove = watcher.expect_msg(MsgType::UserRemove).await;
     assert_eq!(gone.session, old_session);
-    assert!(old.expect_closed().await);
+    let joined: mp::UserState = watcher.expect_msg(MsgType::UserState).await;
+    assert_eq!(joined.session, Some(new.session));
 
     // Two SuperUser logins: the second replaces the first (single admin account).
     let su1 = superuser(srv.addr).await;
@@ -280,6 +282,29 @@ async fn same_identity_replaces_ghost_other_identity_is_refused() {
     let gone: mp::UserRemove = watcher.expect_msg(MsgType::UserRemove).await;
     assert_eq!(gone.session, su1.session);
     assert_ne!(su1.session, su2.session);
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn server_password_is_required_except_for_superuser() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.server_password = Some("5566".into());
+    let srv = start(cfg).await;
+
+    let mut wrong = connect_tls(srv.addr, &Identity::new()).await;
+    let rej = wrong.login("Alice", "1234").await.unwrap_err();
+    assert_eq!(rej.r#type, Some(mp::reject::RejectType::WrongServerPw as i32));
+
+    let mut ok = connect_tls(srv.addr, &Identity::new()).await;
+    ok.login("Alice", "5566").await.unwrap();
+
+    // A wrong password must not kick the existing Alice.
+    let mut thief = connect_tls(srv.addr, &Identity::new()).await;
+    assert!(thief.login("Alice", "").await.is_err());
+    ok.expect_none(MsgType::UserRemove, Duration::from_millis(300)).await;
+
+    superuser(srv.addr).await; // SuperUser uses its own password
     srv.shutdown.cancel();
 }
 
