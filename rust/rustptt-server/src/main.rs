@@ -14,6 +14,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = rustptt_server::Config::from_env()?;
+
+    // `rustptt-server request-log <name>` queues a log request and exits; it never starts the server.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("request-log") {
+        return request_log(&cfg, &args[1..]);
+    }
     let running = rustptt_server::start(cfg).await?;
 
     shutdown_signal().await;
@@ -37,5 +43,28 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn request_log(cfg: &rustptt_server::Config, args: &[String]) -> anyhow::Result<()> {
+    use rustptt_server::logs;
+    let name = match args {
+        [name] if !name.trim().is_empty() => name.trim(),
+        _ => {
+            eprintln!("usage: rustptt-server request-log <name>");
+            std::process::exit(2);
+        }
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    match logs::write_request(&cfg.data_dir, name, now) {
+        Ok((id, _)) => {
+            println!(
+                "queued log request {id} for {name}; it is sent when they are online (24 h); logs go to {}/logs/{}/",
+                cfg.data_dir.display(),
+                logs::dir_name(name)
+            );
+            Ok(())
+        }
+        Err(e) => Err(e.context("request-log failed")),
     }
 }

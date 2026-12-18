@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
 use crate::loc_io::{LocDir, LocWriter};
 use crate::location::LocationStore;
+use crate::logs::{self, RateLimiter};
 use crate::ota::{self, OtaStore};
 use crate::proto::{frame, mp, perm, tunnel_frame, MsgType};
 use crate::state::{ChannelRecord, PasswordHash, State, Store};
@@ -333,6 +334,11 @@ pub struct Server {
     /// The APK on offer; shared by `CHECK`/`GET` and the periodic check.
     pub ota: Arc<OtaStore>,
     ota_checking: Arc<AtomicBool>,
+    /// Log uploads per person per hour. Never held with world, and never across an await.
+    log_rate: Mutex<RateLimiter>,
+    /// A remote-log-request round (or the hourly prune) is still running.
+    log_requesting: Arc<AtomicBool>,
+    log_pruning: Arc<AtomicBool>,
     /// Coalesces location `UPDATE`s to one per member per second. Never held with world.
     pending_updates: Mutex<PendingUpdates>,
     /// When the last accepted `LOCATE_NOW` went out (one server-wide cooldown).
@@ -368,6 +374,9 @@ impl Server {
             loc_writer,
             ota: Arc::new(OtaStore::new(ota_dir)),
             ota_checking: Arc::new(AtomicBool::new(false)),
+            log_rate: Mutex::new(RateLimiter::default()),
+            log_requesting: Arc::new(AtomicBool::new(false)),
+            log_pruning: Arc::new(AtomicBool::new(false)),
             pending_updates: Mutex::new(PendingUpdates::default()),
             last_locate_now: Mutex::new(None),
             #[cfg(feature = "denoise")]
@@ -713,6 +722,10 @@ impl Server {
                 Ok(m) => self.ota_request(client, m),
                 Err(_) => debug!(session = client.session, "undecodable RustpttOta ignored"),
             },
+            MsgType::RustpttLog => match mp::RustpttLog::decode(body) {
+                Ok(m) => self.log_upload(client, m),
+                Err(_) => debug!(session = client.session, "undecodable RustpttLog ignored"),
+            },
             MsgType::PermissionQuery => {
                 let Ok(m) = mp::PermissionQuery::decode(body) else { return Flow::Continue };
                 let w = self.world.lock().unwrap();
@@ -761,6 +774,120 @@ impl Server {
         tokio::spawn(async move {
             ota.current().await;
             flag.store(false, Ordering::Release);
+        });
+    }
+
+    /// `UPLOAD` from radios and phones: checked, stored off the async workers, then `ACK`ed
+    /// (with the `request_id` it carried). Everything else, and stock clients, is ignored.
+    fn log_upload(&self, client: &Arc<Client>, m: mp::RustpttLog) {
+        use mp::rustptt_log::Kind;
+        let kind = m.kind.and_then(|k| Kind::try_from(k).ok()).unwrap_or(Kind::Unspecified);
+        if kind != Kind::Upload {
+            return;
+        }
+        let (name, role) = match self.world.lock().unwrap().user(client.session) {
+            Some(u) => (u.name.clone(), u.role),
+            None => return,
+        };
+        if role != 1 && role != 2 {
+            debug!(session = client.session, role, "RustpttLog from a stock client ignored");
+            return;
+        }
+        let request_id = m.request_id.unwrap_or_default();
+        let ack = move |error: Option<&str>| {
+            frame(
+                MsgType::RustpttLog,
+                &mp::RustpttLog {
+                    kind: Some(Kind::Ack as i32),
+                    request_id: Some(request_id.clone()),
+                    error: error.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        let data = m.data.unwrap_or_default();
+        let now = crate::loc_io::now_ms();
+        if data.len() > logs::MAX_UPLOAD {
+            warn!(%name, size = data.len(), "log upload refused: too large");
+            client.send(ack(Some("too large")));
+            return;
+        }
+        let allowed = self.log_rate.lock().unwrap_or_else(PoisonError::into_inner).try_acquire(&name, now);
+        if !allowed {
+            warn!(%name, "log upload refused: rate limited");
+            client.send(ack(Some("rate limited")));
+            return;
+        }
+        let reason = m.reason.unwrap_or_default();
+        let dir = self.cfg.data_dir.clone();
+        let client = client.clone();
+        tokio::spawn(async move {
+            match logs::save_log(&dir, &name, &reason, &data, now).await {
+                Ok(path) => {
+                    info!(%name, path = %path.display(), size = data.len(), "log stored");
+                    client.send(ack(None));
+                }
+                Err(e) => {
+                    warn!(%name, "log write failed: {e:#}");
+                    client.send(ack(Some("write failed")));
+                }
+            }
+        });
+    }
+
+    /// Called from the 1 s tick: sends queued log requests to people who are online (radios
+    /// and phones) and deletes those request files. A round is skipped while the previous one
+    /// is still running; world is only locked to collect the matching connections.
+    pub fn log_tick(self: &Arc<Self>, now_ms: i64) {
+        if self.log_requesting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let srv = self.clone();
+        tokio::spawn(async move {
+            srv.send_log_requests(now_ms).await;
+            srv.log_requesting.store(false, Ordering::Release);
+        });
+    }
+
+    async fn send_log_requests(&self, now_ms: i64) {
+        let pending = logs::pending_requests(&self.cfg.data_dir, now_ms).await;
+        for req in pending {
+            let want = req.name.to_lowercase();
+            let targets: Vec<Arc<Client>> = {
+                let w = self.world.lock().unwrap();
+                w.authed().filter(|(_, u)| matches!(u.role, 1 | 2) && u.name.to_lowercase() == want).map(|(c, _)| c.clone()).collect()
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            let f = frame(
+                MsgType::RustpttLog,
+                &mp::RustpttLog {
+                    kind: Some(mp::rustptt_log::Kind::Request as i32),
+                    reason: Some("remote".into()),
+                    request_id: Some(req.request_id.clone()),
+                    ..Default::default()
+                },
+            );
+            for c in &targets {
+                c.send(f.clone());
+            }
+            info!(name = %req.name, id = %req.request_id, to = targets.len(), "log requested");
+            if let Err(e) = tokio::fs::remove_file(&req.path).await {
+                warn!("logs: removing {}: {e}", req.path.display());
+            }
+        }
+    }
+
+    /// Hourly: drops logs past retention or over the size cap, off the async workers' critical path.
+    pub fn log_prune(self: &Arc<Self>, now_ms: i64) {
+        if self.log_pruning.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let srv = self.clone();
+        tokio::spawn(async move {
+            logs::prune_logs(&srv.cfg.data_dir, now_ms, logs::MAX_TOTAL).await;
+            srv.log_pruning.store(false, Ordering::Release);
         });
     }
 

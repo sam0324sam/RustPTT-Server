@@ -138,9 +138,13 @@ async fn sweep_loop(server: Arc<Server>, shutdown: CancellationToken) {
                 server.sweep_timeouts();
                 server.location_tick(loc_io::now_ms());
                 server.ota_tick(ticks);
+                server.log_tick(loc_io::now_ms());
                 ticks += 1;
             }
-            _ = prune.tick() => server.loc_writer.prune(loc_io::now_ms()),
+            _ = prune.tick() => {
+                server.loc_writer.prune(loc_io::now_ms());
+                server.log_prune(loc_io::now_ms());
+            }
         }
     }
 }
