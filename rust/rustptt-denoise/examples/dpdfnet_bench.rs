@@ -14,6 +14,10 @@ use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{Array2, Array4};
 use tract_onnx::prelude::*;
 
+// Same allocator as the static musl server binary; musl's own malloc halves tract throughput.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Every model here advances 10 ms per inference.
 const HOP_MS: f64 = 10.0;
 const WARMUP: usize = 50;

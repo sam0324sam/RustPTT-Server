@@ -25,3 +25,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = "symbols"
+
+[dev-dependencies]
+# Benchmarks the allocator the static musl server uses (musl malloc halves tract throughput).
+mimalloc = { version = "0.1", default-features = false }
