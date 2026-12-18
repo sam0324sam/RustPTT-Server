@@ -7,7 +7,7 @@ description = "Server-side 48 kHz DeepFilterNet3 neural speech enhancement libra
 
 [lib]
 name = "rustptt_denoise"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 df = { package = "deep_filter", git = "https://github.com/Rikorose/DeepFilterNet", default-features = false, features = ["tract", "default-model"] }

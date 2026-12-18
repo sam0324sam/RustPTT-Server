@@ -83,16 +83,17 @@ extern "C" {
     fn opus_encoder_ctl(st: *mut OpusEncoderRaw, request: c_int, ...) -> c_int;
 }
 
-#[derive(Clone, Copy)]
-struct DenoiseConfig {
-    enabled: bool,
-    atten_limit_db: f32,
-    bitrate: i32,
-    post_filter_beta: f32,
+/// Settings, read from `RUSTPTT_DENOISE_*` environment variables.
+#[derive(Clone, Copy, Debug)]
+pub struct DenoiseConfig {
+    pub enabled: bool,
+    pub atten_limit_db: f32,
+    pub bitrate: i32,
+    pub post_filter_beta: f32,
 }
 
 impl DenoiseConfig {
-    fn from_env() -> Self {
+    pub fn from_env() -> Self {
         let enabled = std::env::var("RUSTPTT_DENOISE_ENABLED")
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
             .unwrap_or(true);
@@ -225,8 +226,23 @@ impl Drop for SpeakerDenoiseState {
     }
 }
 
+/// Builds the DeepFilterNet3 graph (~930 ms on the J6412); clone it for further speakers.
+fn build_df(cfg: DenoiseConfig) -> Result<DfTract, String> {
+    let df_params = DfParams::default();
+    let r_params = RuntimeParams::default_with_ch(1)
+        .with_atten_lim(cfg.atten_limit_db)
+        .with_post_filter(cfg.post_filter_beta)
+        .with_mask_reduce(ReduceMask::MAX);
+    DfTract::new(df_params, &r_params).map_err(|e| format!("DfTract::new failed: {e}"))
+}
+
 impl SpeakerDenoiseState {
     fn new(cfg: DenoiseConfig) -> Result<Self, String> {
+        Self::with_df(cfg, build_df(cfg)?)
+    }
+
+    /// New speaker around an already built model (a clone of a template is ~0.5 ms).
+    fn with_df(cfg: DenoiseConfig, df: DfTract) -> Result<Self, String> {
         let mut dec_err: c_int = 0;
         let dec = unsafe { opus_decoder_create(SAMPLE_RATE, 1, &mut dec_err) };
         if dec.is_null() || dec_err != 0 {
@@ -251,19 +267,6 @@ impl SpeakerDenoiseState {
             let _ = opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5 as c_int);
             let _ = opus_encoder_ctl(enc, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE);
         }
-
-        let df_params = DfParams::default();
-        let r_params = RuntimeParams::default_with_ch(1)
-            .with_atten_lim(cfg.atten_limit_db)
-            .with_post_filter(cfg.post_filter_beta)
-            .with_mask_reduce(ReduceMask::MAX);
-        let df = DfTract::new(df_params, &r_params).map_err(|e| {
-            unsafe {
-                opus_decoder_destroy(dec);
-                opus_encoder_destroy(enc);
-            }
-            format!("DfTract::new failed: {e}")
-        })?;
 
         Ok(Self {
             dec,
@@ -556,6 +559,62 @@ impl ServerDenoiseEngine {
         }
     }
 }
+
+// ---- Rust API (pure-Rust RustPTT-Server) ----------------------------------------------------
+
+/// Largest Opus packet [`Speaker::process`] produces; size the output buffer with this.
+pub const MAX_OPUS_PACKET: usize = 4096;
+
+/// A built DeepFilterNet3 model. Building takes ~930 ms on the J6412; [`Model::speaker`] then
+/// clones it in ~0.5 ms, so build one per worker thread at startup and clone per speaker.
+pub struct Model {
+    cfg: DenoiseConfig,
+    df: DfTract,
+}
+
+impl Model {
+    pub fn new(cfg: DenoiseConfig) -> Result<Self, String> {
+        Ok(Self { cfg, df: build_df(cfg)? })
+    }
+
+    /// Fresh per-speaker state (own Opus decoder/encoder, pristine model clone).
+    pub fn speaker(&self) -> Result<Speaker, String> {
+        SpeakerDenoiseState::with_df(self.cfg, self.df.clone()).map(Speaker)
+    }
+}
+
+/// What to forward for one voice packet.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Forward the denoised Opus packet: the first `n` bytes of the output buffer.
+    Encoded(usize),
+    /// Duplicate or stale out-of-order packet: forward nothing.
+    Drop,
+    /// Could not decode/encode: forward the original packet unchanged.
+    Passthrough,
+}
+
+/// One speaker's denoising state: Opus decode -> DeepFilterNet3 -> leveler -> Opus encode, with
+/// the duplicate guard, 1.5 s utterance reset and CPU-debt bypass of the C++ integration.
+/// Feed one speaker's packets in order from a single thread.
+pub struct Speaker(SpeakerDenoiseState);
+
+impl Speaker {
+    pub fn process(&mut self, frame_number: u64, opus: &[u8], out: &mut [u8]) -> Outcome {
+        match self.0.process_opus(frame_number, opus, out) {
+            n if n > 0 => Outcome::Encoded(n as usize),
+            RESULT_DROP_DUPLICATE => Outcome::Drop,
+            _ => Outcome::Passthrough,
+        }
+    }
+
+    /// Call after the utterance's last packet (PTT released) so the next one starts clean.
+    pub fn reset_utterance(&mut self) {
+        self.0.reset_utterance();
+    }
+}
+
+// ---- C API (C++ Murmur fork) ----------------------------------------------------------------
 
 static ENGINE: OnceLock<ServerDenoiseEngine> = OnceLock::new();
 
