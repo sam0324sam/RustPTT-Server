@@ -1,0 +1,42 @@
+name: Denoise benchmark (cloud vCPU)
+
+# Single-vCPU inference cost of DeepFilterNet3 vs DPDFNet on a cloud server CPU, as a stand-in
+# for the VPS until it exists. Same example and allocator (mimalloc) as the server.
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/dpdfnet-eval]
+    paths:
+      - 'rust/rustptt-denoise/**'
+      - 'rust/build-env.Dockerfile'
+      - '.github/workflows/denoise-bench.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: CPU
+        run: |
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Hypervisor)'
+          grep -o -w -E 'avx2|fma|avx512f' /proc/cpuinfo | sort | uniq -c
+      - name: Download DPDFNet ONNX models
+        run: |
+          mkdir -p /tmp/models
+          for m in baseline dpdfnet2_48khz_hr; do
+            curl -fsSL -o /tmp/models/$m.onnx "https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/$m.onnx"
+          done
+          ls -l /tmp/models
+      - name: Build
+        run: rust/cargo-linux.sh rustptt-denoise build --release --example dpdfnet_bench
+      - name: Run pinned to one vCPU (3 rounds)
+        run: |
+          for i in 1 2 3; do
+            EXTRA_DOCKER_ARGS="--cpuset-cpus=0 -v /tmp/models:/models:ro" \
+              rust/cargo-linux.sh rustptt-denoise run --release --quiet --example dpdfnet_bench -- \
+              2000 /models/baseline.onnx /models/dpdfnet2_48khz_hr.onnx | tee -a bench.txt
+          done
+          { echo '```'; lscpu | grep 'Model name'; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
