@@ -1,0 +1,356 @@
+//! End-to-end tests: real server on a loopback port, driven by RustPTT-like clients.
+
+mod common;
+
+use common::*;
+use prost::Message;
+use rustptt_server::proto::{mp, perm, MsgType};
+use rustptt_server::voice;
+use std::time::Duration;
+
+async fn logged_in(addr: std::net::SocketAddr, name: &str) -> TestClient {
+    let mut c = connect_tls(addr, &Identity::new()).await;
+    c.login(name, "").await.expect("login ok");
+    c
+}
+
+async fn superuser(addr: std::net::SocketAddr) -> TestClient {
+    let mut c = connect_tls(addr, &Identity::new()).await;
+    c.login("SuperUser", SU_PASSWORD).await.expect("SuperUser login ok");
+    c
+}
+
+#[tokio::test]
+async fn login_sequence_matches_client_expectations() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut c = connect_tls(srv.addr, &Identity::new()).await;
+
+    let v: mp::Version = c.expect_msg(MsgType::Version).await;
+    assert_eq!(v.version_v1, Some(0x010205));
+
+    c.login("Alice", "").await.unwrap();
+    let types: Vec<MsgType> = c.login.iter().map(|(t, _)| *t).collect();
+    let pos = |t| types.iter().position(|x| *x == t).unwrap_or_else(|| panic!("missing {t:?}"));
+    assert!(pos(MsgType::CryptSetup) < pos(MsgType::ServerSync));
+    assert!(pos(MsgType::CodecVersion) < pos(MsgType::ServerSync));
+    assert!(pos(MsgType::ChannelState) < pos(MsgType::UserState));
+
+    let codec = c.login.iter().find(|(t, _)| *t == MsgType::CodecVersion).unwrap();
+    assert_eq!(mp::CodecVersion::decode(codec.1.clone()).unwrap().opus, Some(true));
+    let me = c.login.iter().filter(|(t, _)| *t == MsgType::UserState).map(|(_, b)| mp::UserState::decode(b.clone()).unwrap()).find(|u| u.session == Some(c.session)).unwrap();
+    assert_eq!(me.name.as_deref(), Some("Alice"));
+    assert_eq!(me.channel_id, Some(0));
+    assert_eq!(c.permissions, u64::from(perm::USER));
+    assert!(c.crypt.is_some());
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn voice_over_tcp_tunnel_reaches_channel_members_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut su = superuser(srv.addr).await;
+    su.send(MsgType::ChannelState, &mp::ChannelState { parent: Some(0), name: Some("團隊1".into()), ..Default::default() }).await;
+    let created: mp::ChannelState = su.expect_msg(MsgType::ChannelState).await;
+    let team = created.channel_id.unwrap();
+
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let mut b = logged_in(srv.addr, "Bob").await;
+    let mut c = logged_in(srv.addr, "Carol").await;
+    a.join(team).await;
+    b.join(team).await;
+    // Wait for both moves to be visible.
+    for _ in 0..2 {
+        c.expect(MsgType::UserState).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    a.tunnel(&voice::build_opus(0, 10, &[7; 40], false)).await;
+    a.tunnel(&voice::build_opus(0, 12, &[], true)).await; // empty terminator must be forwarded
+
+    let p1 = b.expect(MsgType::UdpTunnel).await;
+    assert_eq!(parse_relayed(&p1), (a.session, 10, vec![7; 40], false));
+    let p2 = b.expect(MsgType::UdpTunnel).await;
+    assert_eq!(parse_relayed(&p2), (a.session, 12, vec![], true));
+
+    c.expect_none(MsgType::UdpTunnel, Duration::from_millis(300)).await; // other channel
+    a.expect_none(MsgType::UdpTunnel, Duration::from_millis(100)).await; // not echoed to sender
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn udp_voice_and_switching_back_to_tcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let mut b = logged_in(srv.addr, "Bob").await;
+
+    // Encrypted UDP pings are echoed and switch both to UDP delivery.
+    assert!(a.udp_ping(1).await);
+    assert!(b.udp_ping(2).await);
+
+    let mut pkt = voice::build_opus(0, 100, &[3; 60], false);
+    a.udp_send_plain(&pkt).await;
+    let got = b.udp_recv().await.expect("voice over UDP");
+    assert_eq!(parse_relayed(&got), (a.session, 100, vec![3; 60], false));
+
+    // Bob goes to TCP standby (3-byte UDPTunnel), so the next packet arrives tunnelled.
+    b.tunnel(&[0, 0, 0]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    pkt = voice::build_opus(0, 102, &[4; 60], true);
+    a.udp_send_plain(&pkt).await;
+    let t = b.expect(MsgType::UdpTunnel).await;
+    assert_eq!(parse_relayed(&t), (a.session, 102, vec![4; 60], true));
+
+    // Server-side crypt stats are reported in TCP ping replies (client uses `good`).
+    a.send(MsgType::Ping, &mp::Ping { timestamp: Some(55), ..Default::default() }).await;
+    let pong: mp::Ping = a.expect_msg(MsgType::Ping).await;
+    assert_eq!(pong.timestamp, Some(55));
+    assert_eq!(pong.good, Some(3));
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn muted_sender_and_deafened_receiver_get_no_voice() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let mut b = logged_in(srv.addr, "Bob").await;
+
+    a.expect(MsgType::UserState).await; // Bob joined
+    b.send(MsgType::UserState, &mp::UserState { self_deaf: Some(true), ..Default::default() }).await;
+    let st: mp::UserState = a.expect_msg(MsgType::UserState).await;
+    assert_eq!((st.session, st.self_deaf, st.self_mute), (Some(b.session), Some(true), Some(true)));
+    a.tunnel(&voice::build_opus(0, 1, &[1; 10], false)).await;
+    b.expect_none(MsgType::UdpTunnel, Duration::from_millis(300)).await;
+
+    b.send(MsgType::UserState, &mp::UserState { self_mute: Some(false), ..Default::default() }).await;
+    let st: mp::UserState = a.expect_msg(MsgType::UserState).await;
+    assert_eq!((st.self_deaf, st.self_mute), (Some(false), Some(false)));
+    a.send(MsgType::UserState, &mp::UserState { self_mute: Some(true), ..Default::default() }).await;
+    a.tunnel(&voice::build_opus(0, 2, &[1; 10], false)).await;
+    b.expect_none(MsgType::UdpTunnel, Duration::from_millis(300)).await;
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn superuser_manages_channels_and_users_and_state_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+
+    let mut bad = connect_tls(srv.addr, &Identity::new()).await;
+    let rej = bad.login("SuperUser", "wrong").await.unwrap_err();
+    assert_eq!(rej.r#type, Some(mp::reject::RejectType::WrongUserPw as i32));
+
+    let mut su = superuser(srv.addr).await;
+    assert_eq!(su.permissions, u64::from(perm::ADMIN));
+    let mut bob = logged_in(srv.addr, "Bob").await;
+
+    // Bob may not create channels or move others.
+    bob.send(MsgType::ChannelState, &mp::ChannelState { parent: Some(0), name: Some("x".into()), ..Default::default() }).await;
+    let d: mp::PermissionDenied = bob.expect_msg(MsgType::PermissionDenied).await;
+    assert_eq!(d.permission, Some(perm::MAKE_CHANNEL));
+    bob.send(MsgType::PermissionQuery, &mp::PermissionQuery { channel_id: Some(0), ..Default::default() }).await;
+    let q: mp::PermissionQuery = bob.expect_msg(MsgType::PermissionQuery).await;
+    assert_eq!(q.permissions, Some(perm::USER));
+
+    // SuperUser creates 團隊1 > 小組, moves Bob into 小組, then deletes 團隊1.
+    su.send(MsgType::ChannelState, &mp::ChannelState { parent: Some(0), name: Some("團隊1".into()), ..Default::default() }).await;
+    let t1: mp::ChannelState = bob.expect_msg(MsgType::ChannelState).await;
+    let t1 = t1.channel_id.unwrap();
+    su.send(MsgType::ChannelState, &mp::ChannelState { parent: Some(t1), name: Some("小組".into()), ..Default::default() }).await;
+    let sub: mp::ChannelState = bob.expect_msg(MsgType::ChannelState).await;
+    let sub = sub.channel_id.unwrap();
+    // Duplicate sibling name is refused.
+    su.send(MsgType::ChannelState, &mp::ChannelState { parent: Some(0), name: Some("團隊1".into()), ..Default::default() }).await;
+    let d: mp::PermissionDenied = su.expect_msg(MsgType::PermissionDenied).await;
+    assert_eq!(d.r#type, Some(mp::permission_denied::DenyType::ChannelName as i32));
+
+    su.send(MsgType::UserState, &mp::UserState { session: Some(bob.session), channel_id: Some(sub), ..Default::default() }).await;
+    let mv: mp::UserState = bob.expect_msg(MsgType::UserState).await;
+    assert_eq!((mv.session, mv.channel_id, mv.actor), (Some(bob.session), Some(sub), Some(su.session)));
+
+    su.send(MsgType::ChannelRemove, &mp::ChannelRemove { channel_id: t1 }).await;
+    let mv: mp::UserState = bob.expect_msg(MsgType::UserState).await;
+    assert_eq!(mv.channel_id, Some(0)); // moved to the removed channel's parent
+    let r1: mp::ChannelRemove = bob.expect_msg(MsgType::ChannelRemove).await;
+    let r2: mp::ChannelRemove = bob.expect_msg(MsgType::ChannelRemove).await;
+    assert_eq!((r1.channel_id, r2.channel_id), (sub, t1)); // children first
+
+    su.send(MsgType::ChannelState, &mp::ChannelState { parent: Some(0), name: Some("團隊2".into()), ..Default::default() }).await;
+    let t2: mp::ChannelState = su.expect_msg(MsgType::ChannelState).await;
+    srv.shutdown.cancel();
+    let _ = srv.join.await;
+
+    // Restart on the same data dir: 團隊2 is still there, removed channels are gone,
+    // and the certificate is unchanged.
+    let srv2 = start(test_config(dir.path())).await;
+    let mut c = logged_in(srv2.addr, "Carol").await;
+    let names: Vec<String> = c
+        .login
+        .iter()
+        .filter(|(t, _)| *t == MsgType::ChannelState)
+        .map(|(_, b)| mp::ChannelState::decode(b.clone()).unwrap())
+        .filter(|cs| cs.channel_id != Some(0))
+        .map(|cs| cs.name.unwrap())
+        .collect();
+    assert_eq!(names, vec!["團隊2".to_string()]);
+    assert_eq!(t2.name.as_deref(), Some("團隊2"));
+    srv2.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn keepalive_probe_is_answered_and_exempt_from_handshake_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.handshake_timeout = Duration::from_millis(800);
+    let srv = start(cfg).await;
+    let id = Identity::new();
+
+    let mut probe = connect_tls(srv.addr, &id).await;
+    probe.send(MsgType::Ping, &mp::Ping { timestamp: Some(9), rustptt_probe: Some(true), ..Default::default() }).await;
+    let r: mp::Ping = probe.expect_msg(MsgType::Ping).await;
+    assert_eq!((r.timestamp, r.rustptt_probe, r.rustptt_timeout_s), (Some(9), Some(true), Some(600)));
+
+    // A plain pending connection is dropped after the handshake timeout; the probe is not.
+    let mut idle = connect_tls(srv.addr, &id).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(idle.expect_closed().await);
+    probe.send(MsgType::Ping, &mp::Ping { timestamp: Some(10), rustptt_probe: Some(true), ..Default::default() }).await;
+    let r: mp::Ping = probe.expect_msg(MsgType::Ping).await;
+    assert_eq!(r.timestamp, Some(10));
+
+    // Probes never appear as users.
+    let c = logged_in(srv.addr, "Alice").await;
+    let users = c.login.iter().filter(|(t, _)| *t == MsgType::UserState).count();
+    assert_eq!(users, 1);
+
+    // Pre-auth pings without the probe flag are ignored (stock behaviour).
+    let mut plain = connect_tls(srv.addr, &id).await;
+    plain.send(MsgType::Ping, &mp::Ping { timestamp: Some(1), ..Default::default() }).await;
+    plain.expect_none(MsgType::Ping, Duration::from_millis(300)).await;
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn probe_limit_per_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let id = Identity::new();
+    let mut probes = Vec::new();
+    for i in 0..4 {
+        let mut p = connect_tls(srv.addr, &id).await;
+        p.send(MsgType::Ping, &mp::Ping { timestamp: Some(i), rustptt_probe: Some(true), ..Default::default() }).await;
+        p.expect(MsgType::Ping).await;
+        probes.push(p);
+    }
+    let mut fifth = connect_tls(srv.addr, &id).await;
+    fifth.send(MsgType::Ping, &mp::Ping { timestamp: Some(5), rustptt_probe: Some(true), ..Default::default() }).await;
+    assert!(fifth.expect_closed().await);
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn same_identity_replaces_ghost_other_identity_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let id = Identity::new();
+    let mut watcher = logged_in(srv.addr, "Watcher").await;
+
+    let mut old = connect_tls(srv.addr, &id).await;
+    old.login("Alice", "").await.unwrap();
+    let old_session = old.session;
+    watcher.expect(MsgType::UserState).await;
+
+    let mut imposter = connect_tls(srv.addr, &Identity::new()).await;
+    let rej = imposter.login("alice", "").await.unwrap_err();
+    assert_eq!(rej.r#type, Some(mp::reject::RejectType::UsernameInUse as i32));
+
+    let mut new = connect_tls(srv.addr, &id).await;
+    new.login("Alice", "").await.unwrap();
+    assert_ne!(new.session, old_session);
+    let gone: mp::UserRemove = watcher.expect_msg(MsgType::UserRemove).await;
+    assert_eq!(gone.session, old_session);
+    assert!(old.expect_closed().await);
+
+    // Two SuperUser logins: the second replaces the first (single admin account).
+    let su1 = superuser(srv.addr).await;
+    let su2 = superuser(srv.addr).await;
+    let gone: mp::UserRemove = watcher.expect_msg(MsgType::UserRemove).await;
+    assert_eq!(gone.session, su1.session);
+    assert_ne!(su1.session, su2.session);
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn idle_users_time_out_and_others_are_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.timeout = Duration::from_millis(1500);
+    let srv = start(cfg).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let mut b = logged_in(srv.addr, "Bob").await;
+    a.expect(MsgType::UserState).await; // Bob joined
+    // Bob keeps pinging, Alice goes silent.
+    for i in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        b.send(MsgType::Ping, &mp::Ping { timestamp: Some(i), ..Default::default() }).await;
+    }
+    let gone: mp::UserRemove = b.expect_msg(MsgType::UserRemove).await;
+    assert_eq!(gone.session, a.session);
+    assert!(a.expect_closed().await);
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn text_messages_reach_channel_and_direct_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let mut b = logged_in(srv.addr, "Bob").await;
+    a.send(MsgType::TextMessage, &mp::TextMessage { channel_id: vec![0], message: "大家好".into(), ..Default::default() }).await;
+    let m: mp::TextMessage = b.expect_msg(MsgType::TextMessage).await;
+    assert_eq!((m.actor, m.message.as_str()), (Some(a.session), "大家好"));
+    b.send(MsgType::TextMessage, &mp::TextMessage { session: vec![a.session], message: "hi".into(), ..Default::default() }).await;
+    let m: mp::TextMessage = a.expect_msg(MsgType::TextMessage).await;
+    assert_eq!(m.actor, Some(b.session));
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn legacy_info_ping_for_healthcheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let _a = logged_in(srv.addr, "Alice").await;
+    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut req = [0u8; 12];
+    req[4..].copy_from_slice(&0xABCDu64.to_be_bytes());
+    s.send_to(&req, srv.addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(WAIT, s.recv_from(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(n, 24);
+    assert_eq!(&buf[4..12], &0xABCDu64.to_be_bytes());
+    assert_eq!(u32::from_be_bytes(buf[12..16].try_into().unwrap()), 1);
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn crypt_resync_request_and_client_nonce() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    // Client asks for the server nonce with an empty CryptSetup.
+    a.send(MsgType::CryptSetup, &mp::CryptSetup::default()).await;
+    let cs: mp::CryptSetup = a.expect_msg(MsgType::CryptSetup).await;
+    assert_eq!(cs.server_nonce.map(|n| n.len()), Some(16));
+    // Client sends its nonce: server counts a resync.
+    let nonce = a.crypt.as_ref().unwrap().encrypt_iv.to_vec();
+    a.send(MsgType::CryptSetup, &mp::CryptSetup { client_nonce: Some(nonce), ..Default::default() }).await;
+    a.send(MsgType::Ping, &mp::Ping { timestamp: Some(1), ..Default::default() }).await;
+    let pong: mp::Ping = a.expect_msg(MsgType::Ping).await;
+    assert_eq!(pong.resync, Some(1));
+    // UDP still works after the resync.
+    assert!(a.udp_ping(7).await);
+    srv.shutdown.cancel();
+}

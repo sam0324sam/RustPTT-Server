@@ -1,0 +1,123 @@
+//! Mumble TCP control protocol: generated protobuf types and 6-byte frame header.
+
+use bytes::{BufMut, Bytes, BytesMut};
+
+#[allow(clippy::all, missing_docs)]
+pub mod mp {
+    include!(concat!(env!("OUT_DIR"), "/mumble_proto.rs"));
+}
+
+/// Largest control frame accepted from a client (Mumble's own limit is 8 MiB; the RustPTT
+/// client never sends anything close to this).
+pub const MAX_FRAME_LEN: usize = 1 << 20;
+
+/// Mumble TCP message type ids (index into the protocol's message list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MsgType {
+    Version = 0,
+    UdpTunnel = 1,
+    Authenticate = 2,
+    Ping = 3,
+    Reject = 4,
+    ServerSync = 5,
+    ChannelRemove = 6,
+    ChannelState = 7,
+    UserRemove = 8,
+    UserState = 9,
+    BanList = 10,
+    TextMessage = 11,
+    PermissionDenied = 12,
+    Acl = 13,
+    QueryUsers = 14,
+    CryptSetup = 15,
+    ContextActionModify = 16,
+    ContextAction = 17,
+    UserList = 18,
+    VoiceTarget = 19,
+    PermissionQuery = 20,
+    CodecVersion = 21,
+    UserStats = 22,
+    RequestBlob = 23,
+    ServerConfig = 24,
+    SuggestConfig = 25,
+    PluginDataTransmission = 26,
+}
+
+impl MsgType {
+    pub fn from_u16(v: u16) -> Option<Self> {
+        use MsgType::*;
+        Some(match v {
+            0 => Version,
+            1 => UdpTunnel,
+            2 => Authenticate,
+            3 => Ping,
+            4 => Reject,
+            5 => ServerSync,
+            6 => ChannelRemove,
+            7 => ChannelState,
+            8 => UserRemove,
+            9 => UserState,
+            10 => BanList,
+            11 => TextMessage,
+            12 => PermissionDenied,
+            13 => Acl,
+            14 => QueryUsers,
+            15 => CryptSetup,
+            16 => ContextActionModify,
+            17 => ContextAction,
+            18 => UserList,
+            19 => VoiceTarget,
+            20 => PermissionQuery,
+            21 => CodecVersion,
+            22 => UserStats,
+            23 => RequestBlob,
+            24 => ServerConfig,
+            25 => SuggestConfig,
+            26 => PluginDataTransmission,
+            _ => return None,
+        })
+    }
+}
+
+/// Encodes a protobuf message into a complete control frame.
+pub fn frame<M: prost::Message>(ty: MsgType, msg: &M) -> Bytes {
+    let len = msg.encoded_len();
+    let mut buf = BytesMut::with_capacity(6 + len);
+    buf.put_u16(ty as u16);
+    buf.put_u32(len as u32);
+    msg.encode(&mut buf).expect("BytesMut grows on demand");
+    buf.freeze()
+}
+
+/// Wraps a raw (unencrypted, legacy-format) voice packet into a UDPTunnel frame.
+pub fn tunnel_frame(packet: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(6 + packet.len());
+    buf.put_u16(MsgType::UdpTunnel as u16);
+    buf.put_u32(packet.len() as u32);
+    buf.put_slice(packet);
+    buf.freeze()
+}
+
+/// Mumble's legacy (1.2) version encoding: major << 16 | minor << 8 | patch.
+pub const fn version_v1(major: u32, minor: u32, patch: u32) -> u32 {
+    (major << 16) | (minor << 8) | patch
+}
+
+/// Permission bits (Mumble ChanACL::Perm).
+pub mod perm {
+    pub const WRITE: u32 = 0x1;
+    pub const TRAVERSE: u32 = 0x2;
+    pub const ENTER: u32 = 0x4;
+    pub const SPEAK: u32 = 0x8;
+    pub const MUTE_DEAFEN: u32 = 0x10;
+    pub const MOVE: u32 = 0x20;
+    pub const MAKE_CHANNEL: u32 = 0x40;
+    pub const WHISPER: u32 = 0x100;
+    pub const TEXT_MESSAGE: u32 = 0x200;
+
+    /// What every connected user may do in every channel.
+    pub const USER: u32 = TRAVERSE | ENTER | SPEAK | WHISPER | TEXT_MESSAGE;
+    /// SuperUser: everything this server implements.
+    pub const ADMIN: u32 = USER | WRITE | MUTE_DEAFEN | MOVE | MAKE_CHANNEL;
+}

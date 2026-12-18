@@ -1,0 +1,188 @@
+//! Sockets and per-connection tasks.
+
+use crate::config::Config;
+use crate::proto::MAX_FRAME_LEN;
+use crate::server::{Flow, Out, Server, OUT_QUEUE};
+use crate::state::Store;
+use crate::tls;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    pub server: Arc<Server>,
+    pub shutdown: CancellationToken,
+    pub join: JoinHandle<()>,
+}
+
+/// Binds TCP and UDP on the same port (port 0 picks a free one, for tests).
+async fn bind(addr: SocketAddr) -> anyhow::Result<(TcpListener, UdpSocket)> {
+    if addr.port() != 0 {
+        return Ok((TcpListener::bind(addr).await?, UdpSocket::bind(addr).await?));
+    }
+    for _ in 0..20 {
+        let tcp = TcpListener::bind(addr).await?;
+        let local = tcp.local_addr()?;
+        if let Ok(udp) = UdpSocket::bind(local).await {
+            return Ok((tcp, udp));
+        }
+    }
+    anyhow::bail!("could not bind TCP and UDP on the same port")
+}
+
+pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
+    let store = Store::new(&cfg.data_dir);
+    let state = store.load_or_create()?;
+    let acceptor = TlsAcceptor::from(tls::server_config(&state.certificate_pem, &state.key_pem)?);
+    let (tcp, udp) = bind(cfg.bind).await?;
+    let addr = tcp.local_addr()?;
+    let udp = Arc::new(udp);
+    let server = Arc::new(Server::new(cfg, state, store, udp.clone())?);
+    let shutdown = CancellationToken::new();
+    info!(
+        %addr,
+        timeout_s = server.cfg.timeout.as_secs(),
+        channels = server.world.lock().unwrap().channels.len(),
+        "RustPTT-Server {} listening",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    let join = tokio::spawn({
+        let server = server.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let udp_task = tokio::spawn(udp_loop(server.clone(), udp, shutdown.clone()));
+            let sweep_task = tokio::spawn(sweep_loop(server.clone(), shutdown.clone()));
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    accepted = tcp.accept() => match accepted {
+                        Ok((stream, peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            tokio::spawn(connection(server.clone(), acceptor.clone(), stream, peer, shutdown.clone()));
+                        }
+                        Err(e) => {
+                            warn!("accept failed: {e}");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            }
+            udp_task.abort();
+            sweep_task.abort();
+        }
+    });
+    Ok(RunningServer { addr, server, shutdown, join })
+}
+
+async fn udp_loop(server: Arc<Server>, udp: Arc<UdpSocket>, shutdown: CancellationToken) {
+    let mut buf = vec![0u8; 2048];
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            r = udp.recv_from(&mut buf) => match r {
+                Ok((n, from)) => server.handle_udp(&buf[..n], from),
+                // ICMP port-unreachable surfaces as ConnectionReset on some platforms.
+                Err(e) => debug!("udp recv: {e}"),
+            }
+        }
+    }
+}
+
+async fn sweep_loop(server: Arc<Server>, shutdown: CancellationToken) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => server.sweep_timeouts(),
+        }
+    }
+}
+
+async fn connection(server: Arc<Server>, acceptor: TlsAcceptor, stream: TcpStream, peer: SocketAddr, shutdown: CancellationToken) {
+    let tls = match tokio::time::timeout(server.cfg.handshake_timeout, acceptor.accept(stream)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            debug!(%peer, "TLS handshake failed: {e}");
+            return;
+        }
+        Err(_) => {
+            debug!(%peer, "TLS handshake timeout");
+            return;
+        }
+    };
+    let cert_hash = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| tls::cert_hash(c.as_ref()))
+        .unwrap_or_default();
+
+    let (tx, mut rx) = mpsc::channel::<Out>(OUT_QUEUE);
+    let client = server.register(peer, cert_hash, tx);
+    let (mut rd, mut wr) = tokio::io::split(tls);
+
+    let writer = tokio::spawn(async move {
+        while let Some(out) = rx.recv().await {
+            match out {
+                Out::Frame(f) => {
+                    if wr.write_all(&f).await.is_err() {
+                        break;
+                    }
+                    // Flush once the queue is drained, so bursts become one TLS write.
+                    if rx.is_empty() && wr.flush().await.is_err() {
+                        break;
+                    }
+                }
+                Out::Close => break,
+            }
+        }
+        let _ = wr.flush().await;
+        let _ = wr.shutdown().await;
+    });
+
+    client.send(Server::version_frame());
+
+    let reason: &'static str = loop {
+        let mut hdr = [0u8; 6];
+        let read = async {
+            rd.read_exact(&mut hdr).await?;
+            let ty = u16::from_be_bytes([hdr[0], hdr[1]]);
+            let len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+            if len > MAX_FRAME_LEN {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+            }
+            let mut body = vec![0u8; len];
+            rd.read_exact(&mut body).await?;
+            Ok::<_, std::io::Error>((ty, body))
+        };
+        tokio::select! {
+            _ = client.cancel.cancelled() => break "disconnected by server",
+            _ = shutdown.cancelled() => break "server shutting down",
+            r = read => match r {
+                Ok((ty, body)) => {
+                    if let Flow::Close(why) = server.handle(&client, ty, &body) {
+                        break why;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break "closed by client",
+                Err(_) => break "connection error",
+            }
+        }
+    };
+
+    server.unregister(&client, reason);
+    client.close();
+    if tokio::time::timeout(Duration::from_secs(2), writer).await.is_err() {
+        debug!(session = client.session, "writer did not finish in time");
+    }
+}

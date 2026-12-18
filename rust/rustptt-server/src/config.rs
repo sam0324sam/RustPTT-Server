@@ -1,0 +1,116 @@
+//! Runtime configuration from environment variables. Accepts the same `MUMBLE_CONFIG_*`
+//! names as the C++ image's entrypoint so existing compose files keep working.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub bind: SocketAddr,
+    /// Inactivity timeout for authenticated users and keepalive probes.
+    pub timeout: Duration,
+    /// Unauthenticated connections are dropped after this long.
+    pub handshake_timeout: Duration,
+    pub max_users: u32,
+    /// Max bandwidth per user in bits/s (sent in ServerSync).
+    pub bandwidth: u32,
+    pub welcome_text: String,
+    pub server_password: Option<String>,
+    /// If set, (re)sets the SuperUser password on start.
+    pub superuser_password: Option<String>,
+    pub data_dir: PathBuf,
+    pub max_probes: usize,
+    pub max_probes_per_ip: usize,
+    pub allow_ping: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:64738".parse().unwrap(),
+            timeout: Duration::from_secs(600),
+            handshake_timeout: Duration::from_secs(10),
+            max_users: 100,
+            bandwidth: 558_000,
+            welcome_text: String::new(),
+            server_password: None,
+            superuser_password: None,
+            data_dir: PathBuf::from("/data"),
+            max_probes: 64,
+            max_probes_per_ip: 4,
+            allow_ping: true,
+        }
+    }
+}
+
+/// Settings the C++ server understood that this server intentionally ignores
+/// (logged once at start so a migrated compose file does not fail silently).
+const IGNORED: &[&str] = &[
+    "AUTOBANATTEMPTS", "AUTOBANTIMEFRAME", "AUTOBANTIME", "REMEMBERCHANNEL", "BONJOUR",
+    "LISTENERSPERCHANNEL", "LISTENERSPERUSER", "DATABASE", "ICE", "REGISTERNAME",
+    "REGISTERPASSWORD", "REGISTERURL", "REGISTERHOSTNAME", "MESSAGELIMIT", "MESSAGEBURST",
+    "OPUSTHRESHOLD", "CERTREQUIRED", "SENDVERSION", "SUGGESTVERSION", "SUGGESTPOSITIONAL",
+    "SUGGESTPUSHTOTALK", "LOGDAYS", "DEFAULTCHANNEL", "USERNAME", "CHANNELNAME",
+];
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_vars(std::env::vars())
+    }
+
+    pub fn from_vars(vars: impl IntoIterator<Item = (String, String)>) -> anyhow::Result<Self> {
+        let mut cfg = Config::default();
+        let mut port: u16 = 64738;
+        let mut host = String::from("0.0.0.0");
+        for (k, v) in vars {
+            if let Some(name) = k.strip_prefix("MUMBLE_CONFIG_") {
+                let name = name.replace('_', "").to_ascii_uppercase();
+                match name.as_str() {
+                    "PORT" => port = v.parse()?,
+                    "HOST" if !v.is_empty() => host = v,
+                    "TIMEOUT" => cfg.timeout = Duration::from_secs(v.parse()?),
+                    "USERS" => cfg.max_users = v.parse()?,
+                    "BANDWIDTH" => cfg.bandwidth = v.parse()?,
+                    "WELCOMETEXT" => cfg.welcome_text = v,
+                    "SERVERPASSWORD" => cfg.server_password = Some(v).filter(|s| !s.is_empty()),
+                    "ALLOWPING" => cfg.allow_ping = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+                    other if IGNORED.contains(&other) => {
+                        tracing::info!("ignoring unsupported setting MUMBLE_CONFIG_{name}")
+                    }
+                    _ => tracing::warn!("unknown setting {k}"),
+                }
+            } else if k == "MUMBLE_SUPERUSER_PASSWORD" {
+                cfg.superuser_password = Some(v).filter(|s| !s.is_empty());
+            } else if k == "RUSTPTT_DATA_DIR" {
+                cfg.data_dir = PathBuf::from(v);
+            }
+        }
+        cfg.bind = format!("{host}:{port}").parse()?;
+        anyhow::ensure!(cfg.timeout >= Duration::from_secs(30), "timeout must be >= 30s");
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mumble_env_names() {
+        let cfg = Config::from_vars([
+            ("MUMBLE_CONFIG_TIMEOUT".into(), "600".into()),
+            ("MUMBLE_CONFIG_PORT".into(), "64739".into()),
+            ("MUMBLE_CONFIG_BANDWIDTH".into(), "72000".into()),
+            ("MUMBLE_CONFIG_REMEMBERCHANNEL".into(), "true".into()),
+            ("MUMBLE_SUPERUSER_PASSWORD".into(), "pw".into()),
+            ("RUSTPTT_DATA_DIR".into(), "/tmp/x".into()),
+        ])
+        .unwrap();
+        assert_eq!(cfg.timeout, Duration::from_secs(600));
+        assert_eq!(cfg.bind.port(), 64739);
+        assert_eq!(cfg.bandwidth, 72000);
+        assert_eq!(cfg.superuser_password.as_deref(), Some("pw"));
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/x"));
+    }
+}

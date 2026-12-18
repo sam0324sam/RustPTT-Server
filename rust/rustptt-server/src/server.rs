@@ -1,0 +1,845 @@
+//! Shared server state and control-message handling.
+
+use crate::config::Config;
+use crate::crypt::{CryptState, DecryptError};
+use crate::proto::{frame, mp, perm, tunnel_frame, MsgType};
+use crate::state::{ChannelRecord, PasswordHash, State, Store};
+use crate::voice;
+use bytes::Bytes;
+use prost::Message;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+pub const SERVER_VERSION: u32 = crate::proto::version_v1(1, 2, 5);
+pub const SUPERUSER_ID: u32 = 0;
+pub const SUPERUSER_NAME: &str = "SuperUser";
+const MAX_TEXT_LEN: usize = 5000;
+const MAX_NAME_LEN: usize = 100;
+/// Outgoing queue depth per client. Control messages that do not fit disconnect the client
+/// (it is not reading); voice that does not fit is dropped.
+pub const OUT_QUEUE: usize = 1024;
+
+pub enum Out {
+    Frame(Bytes),
+    Close,
+}
+
+/// Connection-level handle shared between the connection task, the UDP loop and the router.
+pub struct Client {
+    pub session: u32,
+    pub peer: SocketAddr,
+    pub cert_hash: String,
+    tx: mpsc::Sender<Out>,
+    pub cancel: CancellationToken,
+    pub crypt: Mutex<CryptState>,
+    pub udp_addr: Mutex<Option<SocketAddr>>,
+    /// Deliver voice over UDP (true) or the TCP tunnel (false).
+    pub udp_active: AtomicBool,
+    pub connected_at: Instant,
+    last_activity_ms: AtomicU64,
+}
+
+impl Client {
+    pub fn new(session: u32, peer: SocketAddr, cert_hash: String, tx: mpsc::Sender<Out>, epoch: Instant) -> Self {
+        let now = Instant::now();
+        Self {
+            session,
+            peer,
+            cert_hash,
+            tx,
+            cancel: CancellationToken::new(),
+            crypt: Mutex::new(CryptState::new_random()),
+            udp_addr: Mutex::new(None),
+            udp_active: AtomicBool::new(false),
+            connected_at: now,
+            last_activity_ms: AtomicU64::new(now.duration_since(epoch).as_millis() as u64),
+        }
+    }
+
+    /// Queues a control frame; a client whose queue is full is disconnected.
+    pub fn send(&self, frame: Bytes) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(Out::Frame(frame)) {
+            warn!(session = self.session, "outgoing queue full, disconnecting");
+            self.cancel.cancel();
+        }
+    }
+
+    /// Queues a voice frame over TCP; dropped if the queue is full.
+    pub fn send_voice(&self, frame: Bytes) {
+        let _ = self.tx.try_send(Out::Frame(frame));
+    }
+
+    pub fn close(&self) {
+        let _ = self.tx.try_send(Out::Close);
+    }
+
+    pub fn touch(&self, epoch: Instant) {
+        self.last_activity_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn idle_ms(&self, epoch: Instant) -> u64 {
+        (epoch.elapsed().as_millis() as u64).saturating_sub(self.last_activity_ms.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UserInfo {
+    pub name: String,
+    pub user_id: Option<u32>,
+    pub channel: u32,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+}
+
+impl UserInfo {
+    fn is_admin(&self) -> bool {
+        self.user_id == Some(SUPERUSER_ID)
+    }
+
+    fn perms(&self) -> u32 {
+        if self.is_admin() { perm::ADMIN } else { perm::USER }
+    }
+}
+
+pub enum Phase {
+    Pending,
+    Probe,
+    Authed(UserInfo),
+}
+
+pub struct Conn {
+    pub client: Arc<Client>,
+    pub phase: Phase,
+}
+
+#[derive(Clone, Debug)]
+pub struct Channel {
+    pub parent: Option<u32>,
+    pub name: String,
+    pub position: i32,
+}
+
+pub struct World {
+    pub channels: BTreeMap<u32, Channel>,
+    pub conns: HashMap<u32, Conn>,
+    next_session: u32,
+    state: State,
+}
+
+impl World {
+    fn authed(&self) -> impl Iterator<Item = (&Arc<Client>, &UserInfo)> {
+        self.conns.values().filter_map(|c| match &c.phase {
+            Phase::Authed(u) => Some((&c.client, u)),
+            _ => None,
+        })
+    }
+
+    fn user(&self, session: u32) -> Option<&UserInfo> {
+        match &self.conns.get(&session)?.phase {
+            Phase::Authed(u) => Some(u),
+            _ => None,
+        }
+    }
+
+    fn user_mut(&mut self, session: u32) -> Option<&mut UserInfo> {
+        match &mut self.conns.get_mut(&session)?.phase {
+            Phase::Authed(u) => Some(u),
+            _ => None,
+        }
+    }
+
+    fn broadcast(&self, frame: &Bytes) {
+        for (c, _) in self.authed() {
+            c.send(frame.clone());
+        }
+    }
+
+    /// Channels in tree order (parents before children).
+    fn channels_tree_order(&self) -> Vec<u32> {
+        let mut out = vec![0];
+        let mut i = 0;
+        while i < out.len() {
+            let parent = out[i];
+            let mut kids: Vec<(i32, &str, u32)> = self
+                .channels
+                .iter()
+                .filter(|(_, c)| c.parent == Some(parent))
+                .map(|(id, c)| (c.position, c.name.as_str(), *id))
+                .collect();
+            kids.sort();
+            out.extend(kids.into_iter().map(|(_, _, id)| id));
+            i += 1;
+        }
+        out
+    }
+
+    fn subtree(&self, root: u32) -> Vec<u32> {
+        let mut out = vec![root];
+        let mut i = 0;
+        while i < out.len() {
+            let p = out[i];
+            out.extend(self.channels.iter().filter(|(_, c)| c.parent == Some(p)).map(|(id, _)| *id));
+            i += 1;
+        }
+        out
+    }
+}
+
+fn channel_state(id: u32, c: &Channel) -> mp::ChannelState {
+    mp::ChannelState {
+        channel_id: Some(id),
+        parent: c.parent,
+        name: Some(c.name.clone()),
+        position: Some(c.position),
+        ..Default::default()
+    }
+}
+
+fn user_state(client: &Client, u: &UserInfo) -> mp::UserState {
+    mp::UserState {
+        session: Some(client.session),
+        name: Some(u.name.clone()),
+        user_id: u.user_id,
+        channel_id: Some(u.channel),
+        self_mute: u.self_mute.then_some(true),
+        self_deaf: u.self_deaf.then_some(true),
+        hash: (!client.cert_hash.is_empty()).then(|| client.cert_hash.clone()),
+        ..Default::default()
+    }
+}
+
+fn reject(kind: mp::reject::RejectType, reason: &str) -> Bytes {
+    frame(MsgType::Reject, &mp::Reject { r#type: Some(kind as i32), reason: Some(reason.into()) })
+}
+
+fn deny(permission: u32, channel: u32, session: u32) -> Bytes {
+    frame(
+        MsgType::PermissionDenied,
+        &mp::PermissionDenied {
+            permission: Some(permission),
+            channel_id: Some(channel),
+            session: Some(session),
+            r#type: Some(mp::permission_denied::DenyType::Permission as i32),
+            ..Default::default()
+        },
+    )
+}
+
+fn deny_kind(kind: mp::permission_denied::DenyType, reason: &str) -> Bytes {
+    frame(
+        MsgType::PermissionDenied,
+        &mp::PermissionDenied { r#type: Some(kind as i32), reason: Some(reason.into()), ..Default::default() },
+    )
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= MAX_NAME_LEN && !name.chars().any(char::is_control)
+}
+
+/// Result of handling one control message.
+pub enum Flow {
+    Continue,
+    /// Close the connection (after flushing anything already queued).
+    Close(&'static str),
+}
+
+pub struct Server {
+    pub cfg: Config,
+    pub epoch: Instant,
+    pub world: Mutex<World>,
+    store: Store,
+    pub udp: Arc<UdpSocket>,
+    udp_map: Mutex<HashMap<SocketAddr, Arc<Client>>>,
+}
+
+impl Server {
+    pub fn new(cfg: Config, mut state: State, store: Store, udp: Arc<UdpSocket>) -> anyhow::Result<Self> {
+        if let Some(pw) = &cfg.superuser_password {
+            state.superuser = Some(PasswordHash::new(pw));
+            store.save(&state)?;
+            info!("SuperUser password set from MUMBLE_SUPERUSER_PASSWORD");
+        }
+        let channels = state
+            .channels
+            .iter()
+            .map(|c| (c.id, Channel { parent: c.parent, name: c.name.clone(), position: c.position }))
+            .collect();
+        Ok(Self {
+            cfg,
+            epoch: Instant::now(),
+            world: Mutex::new(World { channels, conns: HashMap::new(), next_session: 1, state }),
+            store,
+            udp,
+            udp_map: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn persist(&self, w: &mut World) {
+        w.state.channels = w
+            .channels
+            .iter()
+            .map(|(id, c)| ChannelRecord { id: *id, parent: c.parent, name: c.name.clone(), position: c.position })
+            .collect();
+        if let Err(e) = self.store.save(&w.state) {
+            warn!("saving state failed: {e:#}");
+        }
+    }
+
+    /// Registers a new TLS connection; returns its client handle.
+    pub fn register(&self, peer: SocketAddr, cert_hash: String, tx: mpsc::Sender<Out>) -> Arc<Client> {
+        let mut w = self.world.lock().unwrap();
+        let mut session = w.next_session;
+        while session == 0 || w.conns.contains_key(&session) {
+            session = session.wrapping_add(1);
+        }
+        w.next_session = session.wrapping_add(1);
+        let client = Arc::new(Client::new(session, peer, cert_hash, tx, self.epoch));
+        w.conns.insert(session, Conn { client: client.clone(), phase: Phase::Pending });
+        client
+    }
+
+    /// Removes a connection (idempotent; only removes the exact handle given).
+    pub fn unregister(&self, client: &Arc<Client>, reason: &str) {
+        let mut w = self.world.lock().unwrap();
+        let Some(conn) = w.conns.get(&client.session) else { return };
+        if !Arc::ptr_eq(&conn.client, client) {
+            return;
+        }
+        let conn = w.conns.remove(&client.session).unwrap();
+        self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, client));
+        match conn.phase {
+            Phase::Authed(u) => {
+                info!(session = client.session, name = %u.name, "disconnected: {reason}");
+                w.broadcast(&frame(
+                    MsgType::UserRemove,
+                    &mp::UserRemove { session: client.session, ..Default::default() },
+                ));
+            }
+            Phase::Probe => info!(session = client.session, peer = %client.peer, "keepalive probe closed: {reason}"),
+            Phase::Pending => debug!(session = client.session, peer = %client.peer, "connection closed: {reason}"),
+        }
+    }
+
+    pub fn version_frame() -> Bytes {
+        frame(
+            MsgType::Version,
+            &mp::Version {
+                version_v1: Some(SERVER_VERSION),
+                release: Some(format!("RustPTT-Server {}", env!("CARGO_PKG_VERSION"))),
+                os: Some(std::env::consts::OS.into()),
+                os_version: Some(String::new()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Handles one control message from `client`.
+    pub fn handle(&self, client: &Arc<Client>, ty: u16, body: &[u8]) -> Flow {
+        client.touch(self.epoch);
+        let Some(ty) = MsgType::from_u16(ty) else { return Flow::Continue };
+        let phase = {
+            let w = self.world.lock().unwrap();
+            match w.conns.get(&client.session).map(|c| &c.phase) {
+                Some(Phase::Pending) => 0,
+                Some(Phase::Probe) => 1,
+                Some(Phase::Authed(_)) => 2,
+                None => return Flow::Close("removed"),
+            }
+        };
+        match (phase, ty) {
+            (0, MsgType::Version) => Flow::Continue,
+            (0, MsgType::Authenticate) => match mp::Authenticate::decode(body) {
+                Ok(m) => self.authenticate(client, m),
+                Err(_) => Flow::Close("bad Authenticate"),
+            },
+            (0 | 1, MsgType::Ping) => match mp::Ping::decode(body) {
+                Ok(m) if m.rustptt_probe() => self.probe_ping(client, m, phase == 0),
+                _ => Flow::Continue, // stock behaviour: pre-auth pings are ignored
+            },
+            (2, _) => self.handle_authed(client, ty, body),
+            _ => Flow::Continue,
+        }
+    }
+
+    fn probe_ping(&self, client: &Arc<Client>, m: mp::Ping, first: bool) -> Flow {
+        if first {
+            let mut w = self.world.lock().unwrap();
+            let probes: Vec<IpAddr> = w
+                .conns
+                .values()
+                .filter(|c| matches!(c.phase, Phase::Probe))
+                .map(|c| c.client.peer.ip())
+                .collect();
+            let same_ip = probes.iter().filter(|ip| **ip == client.peer.ip()).count();
+            if probes.len() >= self.cfg.max_probes || same_ip >= self.cfg.max_probes_per_ip {
+                warn!(peer = %client.peer, "keepalive probe rejected (limit)");
+                return Flow::Close("probe limit");
+            }
+            if let Some(c) = w.conns.get_mut(&client.session) {
+                c.phase = Phase::Probe;
+            }
+            info!(session = client.session, peer = %client.peer, "keepalive probe connection");
+        }
+        client.send(frame(
+            MsgType::Ping,
+            &mp::Ping {
+                timestamp: m.timestamp,
+                rustptt_probe: Some(true),
+                rustptt_timeout_s: Some(self.cfg.timeout.as_secs() as u32),
+                ..Default::default()
+            },
+        ));
+        Flow::Continue
+    }
+
+    fn authenticate(&self, client: &Arc<Client>, m: mp::Authenticate) -> Flow {
+        use mp::reject::RejectType;
+        let name = m.username().trim().to_string();
+        let password = m.password();
+        if !valid_name(&name) {
+            client.send(reject(RejectType::InvalidUsername, "Invalid username"));
+            return Flow::Close("invalid username");
+        }
+        let is_su = name.eq_ignore_ascii_case(SUPERUSER_NAME);
+
+        let mut w = self.world.lock().unwrap();
+        if is_su {
+            let ok = w.state.superuser.as_ref().is_some_and(|h| h.verify(password));
+            if !ok {
+                client.send(reject(RejectType::WrongUserPw, "Wrong certificate or password for existing user"));
+                return Flow::Close("wrong SuperUser password");
+            }
+        } else if let Some(sp) = &self.cfg.server_password {
+            if password != sp {
+                client.send(reject(RejectType::WrongServerPw, "Invalid server password"));
+                return Flow::Close("wrong server password");
+            }
+        }
+
+        // Same name already connected: replace it if it is the same identity (a "ghost" left
+        // behind by a dead network path), otherwise refuse.
+        let existing = w
+            .authed()
+            .find(|(c, u)| c.session != client.session && u.name.eq_ignore_ascii_case(&name))
+            .map(|(c, u)| (c.clone(), u.user_id));
+        if let Some((old, old_uid)) = existing {
+            let same_identity = (is_su && old_uid == Some(SUPERUSER_ID))
+                || (!client.cert_hash.is_empty() && old.cert_hash == client.cert_hash);
+            if !same_identity {
+                client.send(reject(RejectType::UsernameInUse, "Username already in use"));
+                return Flow::Close("username in use");
+            }
+            info!(old = old.session, new = client.session, name = %name, "replacing ghost session");
+            w.conns.remove(&old.session);
+            self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, &old));
+            w.broadcast(&frame(MsgType::UserRemove, &mp::UserRemove { session: old.session, ..Default::default() }));
+            old.close();
+            old.cancel.cancel();
+        }
+
+        if w.authed().count() as u32 >= self.cfg.max_users {
+            client.send(reject(RejectType::ServerFull, "Server is full"));
+            return Flow::Close("server full");
+        }
+
+        let info = UserInfo {
+            name: name.clone(),
+            user_id: is_su.then_some(SUPERUSER_ID),
+            channel: 0,
+            self_mute: false,
+            self_deaf: false,
+        };
+        let perms = info.perms();
+        if let Some(c) = w.conns.get_mut(&client.session) {
+            c.phase = Phase::Authed(info.clone());
+        }
+
+        // Crypt keys, codec, channel tree, users, then sync.
+        {
+            let cs = client.crypt.lock().unwrap();
+            client.send(frame(
+                MsgType::CryptSetup,
+                &mp::CryptSetup {
+                    key: Some(cs.key.to_vec()),
+                    client_nonce: Some(cs.decrypt_iv.to_vec()),
+                    server_nonce: Some(cs.encrypt_iv.to_vec()),
+                },
+            ));
+        }
+        client.send(frame(
+            MsgType::CodecVersion,
+            &mp::CodecVersion { alpha: 0x8000_000Bu32 as i32, beta: 0, prefer_alpha: true, opus: Some(true) },
+        ));
+        for id in w.channels_tree_order() {
+            client.send(frame(MsgType::ChannelState, &channel_state(id, &w.channels[&id])));
+        }
+        for (c, u) in w.authed().filter(|(c, _)| c.session != client.session) {
+            client.send(frame(MsgType::UserState, &user_state(c, u)));
+        }
+        w.broadcast(&frame(MsgType::UserState, &user_state(client, &info)));
+        client.send(frame(
+            MsgType::ServerSync,
+            &mp::ServerSync {
+                session: Some(client.session),
+                max_bandwidth: Some(self.cfg.bandwidth),
+                welcome_text: Some(self.cfg.welcome_text.clone()),
+                permissions: Some(u64::from(perms)),
+            },
+        ));
+        client.send(frame(
+            MsgType::ServerConfig,
+            &mp::ServerConfig {
+                allow_html: Some(true),
+                message_length: Some(MAX_TEXT_LEN as u32),
+                image_message_length: Some(0),
+                max_users: Some(self.cfg.max_users),
+                ..Default::default()
+            },
+        ));
+        info!(session = client.session, name = %name, peer = %client.peer, admin = is_su, "authenticated");
+        Flow::Continue
+    }
+
+    fn handle_authed(&self, client: &Arc<Client>, ty: MsgType, body: &[u8]) -> Flow {
+        match ty {
+            MsgType::Ping => {
+                let Ok(m) = mp::Ping::decode(body) else { return Flow::Continue };
+                let s = client.crypt.lock().unwrap().stats;
+                client.send(frame(
+                    MsgType::Ping,
+                    &mp::Ping {
+                        timestamp: m.timestamp,
+                        good: Some(s.good),
+                        late: Some(s.late),
+                        lost: Some(s.lost),
+                        resync: Some(s.resync),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MsgType::UdpTunnel => {
+                client.udp_active.store(false, Ordering::Relaxed);
+                self.route_voice(client, body);
+            }
+            MsgType::CryptSetup => {
+                let Ok(m) = mp::CryptSetup::decode(body) else { return Flow::Continue };
+                let mut cs = client.crypt.lock().unwrap();
+                match m.client_nonce {
+                    Some(nonce) => {
+                        if cs.set_decrypt_iv(&nonce) {
+                            debug!(session = client.session, "client resync");
+                        }
+                    }
+                    None => client.send(frame(
+                        MsgType::CryptSetup,
+                        &mp::CryptSetup { server_nonce: Some(cs.encrypt_iv.to_vec()), ..Default::default() },
+                    )),
+                }
+            }
+            MsgType::UserState => {
+                if let Ok(m) = mp::UserState::decode(body) {
+                    self.user_state(client, m);
+                }
+            }
+            MsgType::ChannelState => {
+                if let Ok(m) = mp::ChannelState::decode(body) {
+                    self.channel_state(client, m);
+                }
+            }
+            MsgType::ChannelRemove => {
+                if let Ok(m) = mp::ChannelRemove::decode(body) {
+                    self.channel_remove(client, m.channel_id);
+                }
+            }
+            MsgType::TextMessage => {
+                if let Ok(m) = mp::TextMessage::decode(body) {
+                    self.text_message(client, m);
+                }
+            }
+            MsgType::PermissionQuery => {
+                let Ok(m) = mp::PermissionQuery::decode(body) else { return Flow::Continue };
+                let w = self.world.lock().unwrap();
+                let channel = m.channel_id.unwrap_or(0);
+                if let (Some(u), true) = (w.user(client.session), w.channels.contains_key(&channel)) {
+                    client.send(frame(
+                        MsgType::PermissionQuery,
+                        &mp::PermissionQuery { channel_id: Some(channel), permissions: Some(u.perms()), flush: None },
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Flow::Continue
+    }
+
+    fn user_state(&self, client: &Arc<Client>, m: mp::UserState) {
+        let mut w = self.world.lock().unwrap();
+        let actor = client.session;
+        let target = m.session.unwrap_or(actor);
+        let Some(actor_info) = w.user(actor).cloned() else { return };
+        if w.user(target).is_none() {
+            return;
+        }
+        let mut update = mp::UserState { session: Some(target), actor: Some(actor), ..Default::default() };
+        let mut changed = false;
+
+        if target == actor {
+            let u = w.user_mut(actor).unwrap();
+            if let Some(deaf) = m.self_deaf {
+                u.self_deaf = deaf;
+                if deaf {
+                    u.self_mute = true;
+                }
+                changed = true;
+            }
+            if let Some(mute) = m.self_mute {
+                u.self_mute = mute;
+                if !mute {
+                    u.self_deaf = false;
+                }
+                changed = true;
+            }
+            if changed {
+                update.self_mute = Some(u.self_mute);
+                update.self_deaf = Some(u.self_deaf);
+            }
+        }
+
+        if let Some(channel) = m.channel_id {
+            let needed = if target == actor { perm::ENTER } else { perm::MOVE };
+            if !w.channels.contains_key(&channel) {
+                return;
+            }
+            if actor_info.perms() & needed == 0 {
+                client.send(deny(needed, channel, target));
+                return;
+            }
+            let u = w.user_mut(target).unwrap();
+            if u.channel != channel {
+                u.channel = channel;
+                update.channel_id = Some(channel);
+                changed = true;
+                info!(actor, target, channel, "moved");
+            }
+        }
+
+        if changed {
+            w.broadcast(&frame(MsgType::UserState, &update));
+        }
+    }
+
+    fn channel_state(&self, client: &Arc<Client>, m: mp::ChannelState) {
+        use mp::permission_denied::DenyType;
+        if m.channel_id.is_some() {
+            return; // editing existing channels is not supported by the app
+        }
+        let mut w = self.world.lock().unwrap();
+        let Some(u) = w.user(client.session).cloned() else { return };
+        let Some(parent) = m.parent.filter(|p| w.channels.contains_key(p)) else { return };
+        if u.perms() & perm::MAKE_CHANNEL == 0 {
+            client.send(deny(perm::MAKE_CHANNEL, parent, client.session));
+            return;
+        }
+        let name = m.name().trim().to_string();
+        if !valid_name(&name) {
+            client.send(deny_kind(DenyType::ChannelName, "Invalid channel name"));
+            return;
+        }
+        if w.channels.values().any(|c| c.parent == Some(parent) && c.name.eq_ignore_ascii_case(&name)) {
+            client.send(deny_kind(DenyType::ChannelName, "A channel with this name already exists"));
+            return;
+        }
+        let id = w.channels.keys().max().copied().unwrap_or(0) + 1;
+        let ch = Channel { parent: Some(parent), name: name.clone(), position: m.position.unwrap_or(0) };
+        let msg = frame(MsgType::ChannelState, &channel_state(id, &ch));
+        w.channels.insert(id, ch);
+        self.persist(&mut w);
+        w.broadcast(&msg);
+        info!(actor = client.session, id, parent, name = %name, "channel created");
+    }
+
+    fn channel_remove(&self, client: &Arc<Client>, channel: u32) {
+        let mut w = self.world.lock().unwrap();
+        let Some(u) = w.user(client.session).cloned() else { return };
+        let Some(target) = w.channels.get(&channel).cloned() else { return };
+        let Some(dest) = target.parent else { return }; // root cannot be removed
+        if u.perms() & perm::WRITE == 0 {
+            client.send(deny(perm::WRITE, channel, client.session));
+            return;
+        }
+        let doomed = w.subtree(channel);
+        let doomed_set: HashSet<u32> = doomed.iter().copied().collect();
+        let moved: Vec<u32> = w.authed().filter(|(_, u)| doomed_set.contains(&u.channel)).map(|(c, _)| c.session).collect();
+        for s in moved {
+            w.user_mut(s).unwrap().channel = dest;
+            w.broadcast(&frame(
+                MsgType::UserState,
+                &mp::UserState { session: Some(s), actor: Some(client.session), channel_id: Some(dest), ..Default::default() },
+            ));
+        }
+        for id in doomed.iter().rev() {
+            w.channels.remove(id);
+            w.broadcast(&frame(MsgType::ChannelRemove, &mp::ChannelRemove { channel_id: *id }));
+        }
+        self.persist(&mut w);
+        info!(actor = client.session, channel, removed = doomed.len(), "channel removed");
+    }
+
+    fn text_message(&self, client: &Arc<Client>, m: mp::TextMessage) {
+        use mp::permission_denied::DenyType;
+        let w = self.world.lock().unwrap();
+        let Some(u) = w.user(client.session) else { return };
+        if u.perms() & perm::TEXT_MESSAGE == 0 {
+            return;
+        }
+        if m.message.len() > MAX_TEXT_LEN {
+            client.send(deny_kind(DenyType::TextTooLong, "Message too long"));
+            return;
+        }
+        let channels: HashSet<u32> = m.channel_id.iter().copied().collect();
+        let sessions: HashSet<u32> = m.session.iter().copied().collect();
+        let out = frame(
+            MsgType::TextMessage,
+            &mp::TextMessage {
+                actor: Some(client.session),
+                session: m.session.clone(),
+                channel_id: m.channel_id.clone(),
+                tree_id: vec![],
+                message: m.message.clone(),
+            },
+        );
+        for (c, ru) in w.authed() {
+            if c.session != client.session && (sessions.contains(&c.session) || channels.contains(&ru.channel)) {
+                c.send(out.clone());
+            }
+        }
+    }
+
+    /// Routes one client voice packet (legacy format, already decrypted) to its listeners.
+    pub fn route_voice(&self, sender: &Arc<Client>, packet: &[u8]) {
+        if voice::packet_type(packet) != Some(voice::TYPE_OPUS) {
+            return;
+        }
+        let target = voice::target(packet).unwrap_or(0);
+        let receivers: Vec<Arc<Client>> = {
+            let w = self.world.lock().unwrap();
+            let Some(u) = w.user(sender.session) else { return };
+            if u.self_mute {
+                return;
+            }
+            match target {
+                voice::TARGET_NORMAL => w
+                    .authed()
+                    .filter(|(c, ru)| c.session != sender.session && ru.channel == u.channel && !ru.self_deaf)
+                    .map(|(c, _)| c.clone())
+                    .collect(),
+                voice::TARGET_LOOPBACK => vec![sender.clone()],
+                _ => return, // whisper/shout targets are not supported
+            }
+        };
+        if receivers.is_empty() {
+            return;
+        }
+        let out = voice::relay(packet, 0, sender.session);
+        for r in &receivers {
+            self.deliver_voice(r, &out);
+        }
+    }
+
+    fn deliver_voice(&self, to: &Arc<Client>, packet: &[u8]) {
+        if to.udp_active.load(Ordering::Relaxed) {
+            if let Some(addr) = *to.udp_addr.lock().unwrap() {
+                let enc = to.crypt.lock().unwrap().encrypt(packet);
+                let _ = self.udp.try_send_to(&enc, addr);
+                return;
+            }
+        }
+        to.send_voice(tunnel_frame(packet));
+    }
+
+    /// Handles one UDP datagram.
+    pub fn handle_udp(&self, data: &[u8], from: SocketAddr) {
+        if self.cfg.allow_ping {
+            let users = self.world.lock().unwrap().authed().count() as u32;
+            if let Some(reply) = voice::info_ping_reply(data, SERVER_VERSION, users, self.cfg.max_users, self.cfg.bandwidth) {
+                let _ = self.udp.try_send_to(&reply, from);
+                return;
+            }
+        }
+
+        let known = self.udp_map.lock().unwrap().get(&from).cloned();
+        let (client, plain) = match known {
+            Some(c) => {
+                let res = c.crypt.lock().unwrap().decrypt(data);
+                match res {
+                    Ok(p) => (c, p),
+                    Err(DecryptError::NeedResync) => {
+                        c.send(frame(MsgType::CryptSetup, &mp::CryptSetup::default()));
+                        return;
+                    }
+                    Err(DecryptError::Invalid) => return,
+                }
+            }
+            None => match self.match_unknown_udp(data, from) {
+                Some(x) => x,
+                None => return,
+            },
+        };
+
+        client.udp_active.store(true, Ordering::Relaxed);
+        match voice::packet_type(&plain) {
+            Some(voice::TYPE_PING) => {
+                let enc = client.crypt.lock().unwrap().encrypt(&plain);
+                let _ = self.udp.try_send_to(&enc, from);
+            }
+            Some(voice::TYPE_OPUS) => self.route_voice(&client, &plain),
+            _ => {}
+        }
+    }
+
+    /// A datagram from an address we have not seen: find the authenticated user whose key
+    /// decrypts it (same IP first), then remember the address.
+    fn match_unknown_udp(&self, data: &[u8], from: SocketAddr) -> Option<(Arc<Client>, Vec<u8>)> {
+        let mut candidates: Vec<Arc<Client>> = {
+            let w = self.world.lock().unwrap();
+            w.authed().map(|(c, _)| c.clone()).collect()
+        };
+        candidates.sort_by_key(|c| c.peer.ip() != from.ip());
+        for c in candidates {
+            let res = c.crypt.lock().unwrap().decrypt(data);
+            if let Ok(plain) = res {
+                let mut map = self.udp_map.lock().unwrap();
+                map.retain(|_, x| !Arc::ptr_eq(x, &c));
+                map.insert(from, c.clone());
+                *c.udp_addr.lock().unwrap() = Some(from);
+                debug!(session = c.session, %from, "UDP address learned");
+                return Some((c, plain));
+            }
+        }
+        None
+    }
+
+    /// Disconnects connections past their handshake or inactivity timeout.
+    pub fn sweep_timeouts(&self) {
+        let w = self.world.lock().unwrap();
+        let timeout_ms = self.cfg.timeout.as_millis() as u64;
+        for conn in w.conns.values() {
+            let c = &conn.client;
+            let expired = match conn.phase {
+                Phase::Pending => c.connected_at.elapsed() > self.cfg.handshake_timeout,
+                Phase::Probe | Phase::Authed(_) => c.idle_ms(self.epoch) > timeout_ms,
+            };
+            if expired {
+                info!(session = c.session, peer = %c.peer, "timeout");
+                c.cancel.cancel();
+            }
+        }
+    }
+}
