@@ -53,7 +53,7 @@ check "runs as rustptt, not root"   "[ \$(ps -o user= -C rustptt-server) = rustp
 check "env file is 0600 root"       "[ \$(stat -c %a:%U /etc/rustptt-server/rustptt-server.env) = 600:root ]"
 check "state file is 0600 rustptt"  "[ \$(stat -c %a:%U /var/lib/rustptt-server/rustptt-server.json) = 600:rustptt ]"
 check "journald limit installed"    "test -f /etc/systemd/journald.conf.d/90-rustptt.conf"
-check "denoise loaded"              "journalctl -u rustptt-server -o cat | grep -q 'denoise: DeepFilterNet3 loaded'"
+check "denoise loaded"              "journalctl -u rustptt-server -o cat | grep -q 'denoise: DPDFNet loaded'"
 echo "info server RSS: $(ps -o rss= -C rustptt-server | awk '{printf "%.0f MiB", $1/1024}')"
 echo "info memory: $(free -m | awk '/^Mem:/ {print $3 " MiB used of " $2}')"
 echo "info journal: $(journalctl -u rustptt-server -o cat | grep -E 'listening' | tail -n1)"

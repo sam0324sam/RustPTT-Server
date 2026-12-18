@@ -1,13 +1,14 @@
-//! Server-side DeepFilterNet3 denoising (build feature `denoise`), ported from the C++ server's
+//! Server-side DPDFNet denoising (build feature `denoise`), ported from the C++ server's
 //! sharded worker pool:
 //!
 //! - One worker thread per shard; a speaker always maps to the same shard, so its packets stay in
 //!   order and its denoise state needs no lock.
 //! - Bounded queue per shard: when full, the oldest non-final packet is dropped, so latency never
 //!   snowballs and the network tasks never block.
-//! - Each worker builds the model once and clones it per speaker (~0.5 ms instead of ~930 ms).
-//! - The duplicate/stale guard, 1.5 s utterance reset, pristine-model reset and the 100 ms
-//!   CPU-debt bypass live in rustptt-denoise.
+//! - The model graph is loaded once (~0.1 s) and shared; a new speaker only allocates its own
+//!   Opus codecs and recurrent state.
+//! - The duplicate/stale guard, 1.5 s utterance reset, model-state reset and the 100 ms CPU-debt
+//!   bypass live in rustptt-denoise.
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -56,8 +57,8 @@ pub struct DenoisePool {
 }
 
 impl DenoisePool {
-    /// Starts `workers` threads (0 = CPU count clamped to 2..=16), each loading its own model,
-    /// and blocks until all are loaded (~1 s). Fails if any model fails to load.
+    /// Starts `workers` threads (0 = CPU count clamped to 2..=16) on the shared model (loaded by
+    /// the first, ~0.1 s) and blocks until all are ready. Fails if the model fails to load.
     pub fn start(cfg: DenoiseConfig, workers: usize, udp: Arc<UdpSocket>) -> Result<Self, String> {
         let n = match workers {
             0 => std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 16),
@@ -90,10 +91,8 @@ impl DenoisePool {
         }
         info!(
             workers = n,
-            atten_limit_db = cfg.atten_limit_db,
             bitrate = cfg.bitrate,
-            post_filter = cfg.post_filter_beta,
-            "denoise: DeepFilterNet3 loaded"
+            "denoise: DPDFNet loaded"
         );
         Ok(pool)
     }

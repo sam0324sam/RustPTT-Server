@@ -1,11 +1,12 @@
-//! Server-side 48 kHz DeepFilterNet3 neural speech enhancement for RustPTT-Server.
+//! Server-side DPDFNet neural speech enhancement for RustPTT-Server.
 //!
-//! Hooks directly into `Server::processMsg` (covering both Wi-Fi UDP and 4G TCP UDPTunnel):
-//! Opus (48 kHz) -> decode_float -> DeepFilterNet3 (10 ms / 480 samples) -> encode_float -> Opus.
+//! Per voice packet: Opus -> decode_float at 16 kHz -> DPDFNet baseline (10 ms / 160 samples,
+//! see [`dpdfnet`]) -> leveler -> encode_float -> Opus (wideband). Opus decodes any stream at any
+//! rate, so clients keep sending and receiving their usual 48 kHz Opus.
 //!
 //! Real-time guard: if a speaker's worker accumulates more than `PROCESSING_DEBT_BYPASS_US` of
-//! processing debt (processing time beyond the audio duration, i.e. CPU starved), DeepFilterNet3
-//! is skipped for the rest of that utterance (still decoded/re-encoded through the same Opus
+//! processing debt (processing time beyond the audio duration, i.e. CPU starved), DPDFNet is
+//! skipped for the rest of that utterance (still decoded/re-encoded through the same Opus
 //! encoder) instead of letting the stream fall behind, stretch and reorder at the receivers.
 
 use std::collections::HashMap;
@@ -13,12 +14,13 @@ use std::ffi::c_int;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use df::tract::{DfParams, DfTract, ReduceMask, RuntimeParams};
-use ndarray::{ArrayView2, ArrayViewMut2};
+pub mod dpdfnet;
 
-const SAMPLE_RATE: c_int = 48_000;
-const HOP_SIZE: usize = 480; // 10 ms @ 48 kHz
-const MAX_FRAME_SAMPLES: usize = 5760; // 120 ms max Opus packet
+use dpdfnet::{Enhancer, Net};
+
+const SAMPLE_RATE: c_int = dpdfnet::SAMPLE_RATE as c_int;
+const HOP_SIZE: usize = dpdfnet::HOP; // 10 ms
+const MAX_FRAME_SAMPLES: usize = dpdfnet::SAMPLE_RATE * 120 / 1000; // 120 ms max Opus packet
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
 const OPUS_SET_VBR_REQUEST: c_int = 4006;
@@ -38,7 +40,7 @@ const RESULT_DROP_DUPLICATE: isize = -2;
 /// Any negative result other than -2 makes the C++ worker forward the original packet.
 const RESULT_PASSTHROUGH: isize = -1;
 /// Accumulated processing debt (worker slower than real time) that switches the rest of an
-/// utterance to DFN-less decode/encode. Network jitter cannot contribute to this debt.
+/// utterance to DPDFNet-less decode/encode. Network jitter cannot contribute to this debt.
 const PROCESSING_DEBT_BYPASS_US: u64 = 100_000;
 const FRAME_MS: u64 = 10;
 
@@ -87,9 +89,7 @@ extern "C" {
 #[derive(Clone, Copy, Debug)]
 pub struct DenoiseConfig {
     pub enabled: bool,
-    pub atten_limit_db: f32,
     pub bitrate: i32,
-    pub post_filter_beta: f32,
 }
 
 impl DenoiseConfig {
@@ -97,31 +97,16 @@ impl DenoiseConfig {
         let enabled = std::env::var("RUSTPTT_DENOISE_ENABLED")
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
             .unwrap_or(true);
-        let atten_limit_db = std::env::var("RUSTPTT_DENOISE_ATTEN_LIMIT_DB")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .map(|v| v.clamp(0.0, 100.0))
-            .unwrap_or(30.0);
         let bitrate = std::env::var("RUSTPTT_DENOISE_BITRATE")
             .ok()
             .and_then(|v| v.parse::<i32>().ok())
             .map(|v| v.clamp(12_000, 96_000))
             .unwrap_or(32_000);
-        let post_filter_beta = std::env::var("RUSTPTT_DENOISE_POST_FILTER")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .map(|v| v.clamp(0.0, 0.05))
-            .unwrap_or(0.0);
-        Self {
-            enabled,
-            atten_limit_db,
-            bitrate,
-            post_filter_beta,
-        }
+        Self { enabled, bitrate }
     }
 }
 
-/// Single clean post-DeepFilterNet3 speech-gated RMS leveler + soft peak limiter.
+/// Single clean post-DPDFNet speech-gated RMS leveler + soft peak limiter.
 /// Runs AFTER neural noise suppression so silence/background noise is never pumped.
 struct PostDenoiseLeveler {
     gain: f32,
@@ -177,15 +162,7 @@ impl PostDenoiseLeveler {
 struct SpeakerDenoiseState {
     dec: *mut OpusDecoderRaw,
     enc: *mut OpusEncoderRaw,
-    df: DfTract,
-    /// Snapshot of `df` taken right after construction, restored at every utterance reset.
-    /// `DfTract::init()` (deep_filter rev 7b14b89) does not clear its noisy-spectrum ring buffer
-    /// `rolling_spec_buf_x`: every call appends `df_order` zero frames behind the old ones, and the
-    /// deep-filter stage reads the oldest frames from the front. Each reset therefore delayed the
-    /// 0-5 kHz band by another ~50 ms, and a new PTT utterance replayed the previous one's tail
-    /// (seconds of old speech after enough utterances). Cloning the pristine model resets that
-    /// buffer, the STFT memory, the normalisation state and the RNN states in one step.
-    df_pristine: DfTract,
+    enhancer: Enhancer,
     leveler: PostDenoiseLeveler,
     last_frame_number: Option<u64>,
     last_packet_at: Option<Instant>,
@@ -195,7 +172,7 @@ struct SpeakerDenoiseState {
     /// Accumulated processing debt: sum of (processing time - audio duration), floored at 0.
     /// Only grows when this worker genuinely cannot keep up with real time.
     debt_us: u64,
-    /// Utterance switched to DFN-less processing because the debt exceeded the budget.
+    /// Utterance switched to DPDFNet-less processing because the debt exceeded the budget.
     bypass: bool,
     stats: UtteranceStats,
     in_pcm: Vec<f32>,
@@ -226,23 +203,13 @@ impl Drop for SpeakerDenoiseState {
     }
 }
 
-/// Builds the DeepFilterNet3 graph (~930 ms on the J6412); clone it for further speakers.
-fn build_df(cfg: DenoiseConfig) -> Result<DfTract, String> {
-    let df_params = DfParams::default();
-    let r_params = RuntimeParams::default_with_ch(1)
-        .with_atten_lim(cfg.atten_limit_db)
-        .with_post_filter(cfg.post_filter_beta)
-        .with_mask_reduce(ReduceMask::MAX);
-    DfTract::new(df_params, &r_params).map_err(|e| format!("DfTract::new failed: {e}"))
-}
-
 impl SpeakerDenoiseState {
     fn new(cfg: DenoiseConfig) -> Result<Self, String> {
-        Self::with_df(cfg, build_df(cfg)?)
+        Self::with_net(cfg, Net::shared()?)
     }
 
-    /// New speaker around an already built model (a clone of a template is ~0.5 ms).
-    fn with_df(cfg: DenoiseConfig, df: DfTract) -> Result<Self, String> {
+    /// New speaker on the shared model: only its own codec and recurrent state are allocated.
+    fn with_net(cfg: DenoiseConfig, net: Arc<Net>) -> Result<Self, String> {
         let mut dec_err: c_int = 0;
         let dec = unsafe { opus_decoder_create(SAMPLE_RATE, 1, &mut dec_err) };
         if dec.is_null() || dec_err != 0 {
@@ -271,8 +238,7 @@ impl SpeakerDenoiseState {
         Ok(Self {
             dec,
             enc,
-            df_pristine: df.clone(),
-            df,
+            enhancer: Enhancer::new(net),
             leveler: PostDenoiseLeveler::new(),
             last_frame_number: None,
             last_packet_at: None,
@@ -285,8 +251,8 @@ impl SpeakerDenoiseState {
         })
     }
 
-    /// Resets per-utterance DeepFilterNet3 (pristine clone), leveler, sequence guard and Opus codec
-    /// state in ~0.5 ms without rebuilding the compiled DeepFilterNet3 tract graph (~930 ms).
+    /// Resets the DPDFNet recurrent state, leveler, sequence guard and Opus codec state, so the
+    /// next PTT utterance starts as if from a fresh model.
     fn reset_utterance(&mut self) {
         let s = std::mem::take(&mut self.stats);
         if s.packets > 0 {
@@ -301,7 +267,7 @@ impl SpeakerDenoiseState {
                 s.arrival_lag_max_ms,
             );
         }
-        self.df.clone_from(&self.df_pristine);
+        self.enhancer.reset();
         self.leveler.reset();
         self.last_frame_number = None;
         self.last_packet_at = None;
@@ -369,7 +335,7 @@ impl SpeakerDenoiseState {
                 self.bypass = true;
                 eprintln!(
                     "[rustptt-denoise] Worker {} ms behind real time (CPU starved); skipping \
-                     DeepFilterNet3 for the rest of this utterance",
+                     DPDFNet for the rest of this utterance",
                     self.debt_us / 1000
                 );
             }
@@ -380,7 +346,7 @@ impl SpeakerDenoiseState {
         }
     }
 
-    /// Opus decode -> DeepFilterNet3 (skipped while `bypass`) -> leveler -> Opus encode.
+    /// Opus decode -> DPDFNet (skipped while `bypass`) -> leveler -> Opus encode.
     /// Bypass keeps the same decoder/encoder so the forwarded stream never switches encoders.
     /// Returns (encoded bytes, decoded samples).
     fn decode_enhance_encode(&mut self, in_opus: &[u8], out_opus: &mut [u8]) -> Result<(isize, usize), ()> {
@@ -398,30 +364,23 @@ impl SpeakerDenoiseState {
             return Err(());
         }
         let n_samples = decoded as usize;
-        if n_samples > MAX_FRAME_SAMPLES || n_samples % HOP_SIZE != 0 {
+        if n_samples > MAX_FRAME_SAMPLES || !n_samples.is_multiple_of(HOP_SIZE) {
             return Err(());
         }
 
         if self.bypass {
             self.out_pcm[..n_samples].copy_from_slice(&self.in_pcm[..n_samples]);
         } else {
-            let mut offset = 0usize;
-            while offset < n_samples {
-                let Ok(noisy) =
-                    ArrayView2::from_shape((1, HOP_SIZE), &self.in_pcm[offset..offset + HOP_SIZE])
-                else {
-                    return Err(());
-                };
-                let Ok(enh) = ArrayViewMut2::from_shape(
-                    (1, HOP_SIZE),
-                    &mut self.out_pcm[offset..offset + HOP_SIZE],
-                ) else {
-                    return Err(());
-                };
-                if self.df.process(noisy, enh).is_err() {
+            let hops = self.in_pcm[..n_samples]
+                .as_chunks::<HOP_SIZE>()
+                .0
+                .iter()
+                .zip(self.out_pcm[..n_samples].as_chunks_mut::<HOP_SIZE>().0);
+            for (noisy, enhanced) in hops {
+                if let Err(err) = self.enhancer.process_hop(noisy, enhanced) {
+                    eprintln!("[rustptt-denoise] {err}");
                     return Err(());
                 }
-                offset += HOP_SIZE;
             }
         }
 
@@ -455,8 +414,8 @@ impl ServerDenoiseEngine {
         let cfg = DenoiseConfig::from_env();
         if cfg.enabled {
             eprintln!(
-                "[rustptt-denoise] Initialized DeepFilterNet3 (48kHz, atten_limit={:.1}dB, post_filter={:.3}, bitrate={}bps)",
-                cfg.atten_limit_db, cfg.post_filter_beta, cfg.bitrate
+                "[rustptt-denoise] Initialized DPDFNet baseline (16kHz, bitrate={}bps)",
+                cfg.bitrate
             );
         } else {
             eprintln!("[rustptt-denoise] Disabled via RUSTPTT_DENOISE_ENABLED=false");
@@ -565,21 +524,21 @@ impl ServerDenoiseEngine {
 /// Largest Opus packet [`Speaker::process`] produces; size the output buffer with this.
 pub const MAX_OPUS_PACKET: usize = 4096;
 
-/// A built DeepFilterNet3 model. Building takes ~930 ms on the J6412; [`Model::speaker`] then
-/// clones it in ~0.5 ms, so build one per worker thread at startup and clone per speaker.
+/// The DPDFNet model. The graph is loaded once per process and shared by every [`Model`] and
+/// [`Speaker`]; build a `Model` at startup so the first speaker does not pay for the load.
 pub struct Model {
     cfg: DenoiseConfig,
-    df: DfTract,
+    net: Arc<Net>,
 }
 
 impl Model {
     pub fn new(cfg: DenoiseConfig) -> Result<Self, String> {
-        Ok(Self { cfg, df: build_df(cfg)? })
+        Ok(Self { cfg, net: Net::shared()? })
     }
 
-    /// Fresh per-speaker state (own Opus decoder/encoder, pristine model clone).
+    /// Fresh per-speaker state (own Opus decoder/encoder and model state).
     pub fn speaker(&self) -> Result<Speaker, String> {
-        SpeakerDenoiseState::with_df(self.cfg, self.df.clone()).map(Speaker)
+        SpeakerDenoiseState::with_net(self.cfg, Arc::clone(&self.net)).map(Speaker)
     }
 }
 
@@ -594,7 +553,7 @@ pub enum Outcome {
     Passthrough,
 }
 
-/// One speaker's denoising state: Opus decode -> DeepFilterNet3 -> leveler -> Opus encode, with
+/// One speaker's denoising state: Opus decode -> DPDFNet -> leveler -> Opus encode, with
 /// the duplicate guard, 1.5 s utterance reset and CPU-debt bypass of the C++ integration.
 /// Feed one speaker's packets in order from a single thread.
 pub struct Speaker(SpeakerDenoiseState);
@@ -631,7 +590,7 @@ pub extern "C" fn rustptt_denoise_init() -> c_int {
     match eng.prewarm_pool() {
         Ok(count) => {
             eprintln!(
-                "[rustptt-denoise] DeepFilterNet3 model warmup OK (prewarmed_pool={count})"
+                "[rustptt-denoise] DPDFNet model warmup OK (prewarmed_pool={count})"
             );
             1
         }
@@ -642,6 +601,9 @@ pub extern "C" fn rustptt_denoise_init() -> c_int {
     }
 }
 
+/// # Safety
+/// `in_opus` must point to `in_len` readable bytes and `out_opus` to `out_cap` writable bytes
+/// (either may be null only with a zero length), valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn rustptt_denoise_opus_packet(
     session_id: u32,
@@ -722,9 +684,7 @@ mod tests {
 
     fn enhance(state: &mut SpeakerDenoiseState, noisy: &[f32]) -> Vec<f32> {
         let mut out = vec![0.0f32; HOP_SIZE];
-        let noisy_view = ArrayView2::from_shape((1, HOP_SIZE), noisy).unwrap();
-        let enh_view = ArrayViewMut2::from_shape((1, HOP_SIZE), &mut out[..]).unwrap();
-        state.df.process(noisy_view, enh_view).unwrap();
+        state.enhancer.process_hop(noisy, &mut out).unwrap();
         out
     }
 
@@ -734,16 +694,11 @@ mod tests {
     }
 
     /// Regression: after many PTT utterances, a silent utterance must not replay the tail of the
-    /// previous one. deep_filter's `DfTract::init()` never clears its noisy-spectrum ring buffer,
-    /// so each reset used to delay the deep-filter band by another ~50 ms and leak old speech.
+    /// previous one. DeepFilterNet3's `DfTract::init()` never cleared its noisy-spectrum ring
+    /// buffer and leaked old speech this way; the reset must leave no trace of earlier audio.
     #[test]
     fn utterance_reset_does_not_replay_previous_speech() {
-        let cfg = DenoiseConfig {
-            enabled: true,
-            atten_limit_db: 30.0,
-            bitrate: 32_000,
-            post_filter_beta: 0.0,
-        };
+        let cfg = DenoiseConfig { enabled: true, bitrate: 32_000 };
         let mut state = SpeakerDenoiseState::new(cfg).expect("state");
         for utterance in 0..15 {
             for hop in 0..HOPS_PER_UTTERANCE {

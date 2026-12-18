@@ -1,6 +1,6 @@
 # RustPTT-Server：NAS 部署與 4G 省電設定
 
-本目錄的 [`docker-compose.yml`](docker-compose.yml) 使用 `ghcr.io/sam0324sam/rustptt-server` 映像檔（含伺服器端 DeepFilterNet3 降噪，見[專案 README](../../README.md)），
+本目錄的 [`docker-compose.yml`](docker-compose.yml) 使用 `ghcr.io/sam0324sam/rustptt-server` 映像檔（含伺服器端 DPDFNet 降噪，見[專案 README](../../README.md)），
 可直接取代官方的 `mumblevoip/mumble-server`：沿用既有的 `./data` 資料夾即可保留頻道、帳號與憑證。
 
 ## 為什麼伺服器要改
@@ -40,7 +40,7 @@ RustPTT 用戶端在**行動網路**下改走「TCP 待機」：語音經既有 
    docker exec rustptt-server grep -i '^timeout' /data/mumble_server_config.ini
    ```
 
-   應顯示 `timeout=600`。容器 log 應出現 `[rustptt-denoise] Initialized DeepFilterNet3` 與 `model warmup OK`。
+   應顯示 `timeout=600`。容器 log 應出現 `[rustptt-denoise] Initialized DPDFNet baseline` 與 `model warmup OK`。
 
 > ⚠️ 若曾經透過 Ice/gRPC 對某個虛擬伺服器單獨設定過 `timeout`，資料庫裡的值會覆蓋 ini（`Server.cpp` 讀取 `getConfigurationTo(..., "timeout", ...)`）。
 > 有疑慮時用管理工具把該虛擬伺服器的 `timeout` 清掉或設為 600。

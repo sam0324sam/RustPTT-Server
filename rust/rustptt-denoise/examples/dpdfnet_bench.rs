@@ -1,17 +1,17 @@
-//! Single-thread inference benchmark: DeepFilterNet3 (current) vs DPDFNet ONNX models, all
-//! through tract, on the machine it runs on. Prints µs per 10 ms hop and the real-time factor.
+//! Single-thread DPDFNet inference benchmark on the machine it runs on. Prints µs per 10 ms hop
+//! and the real-time factor.
 //!
 //! Usage: dpdfnet_bench [FRAMES] [MODEL.onnx ...]
 //!
-//! Each DPDFNet model is fed the same deterministic pseudo-random spectra as
-//! `tools/dpdfnet_ref.py`, which runs them through onnxruntime; matching checksums show tract
-//! computes the same thing.
+//! Always measures the embedded model through [`Enhancer`] (window, FFTs and inference: the
+//! server's whole per-hop cost). Each extra ONNX file is measured on inference alone and fed the
+//! same deterministic pseudo-random spectra as `tools/dpdfnet_ref.py`, which runs it through
+//! onnxruntime; matching checksums show tract computes the same thing.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use df::tract::{DfParams, DfTract, RuntimeParams};
-use ndarray::{Array2, Array4};
+use rustptt_denoise::dpdfnet::{Enhancer, Net, HOP};
 use tract_onnx::prelude::*;
 
 // Same allocator as the static musl server binary; musl's own malloc halves tract throughput.
@@ -43,23 +43,23 @@ fn report(name: &str, frames: usize, secs: f64) {
     );
 }
 
-fn bench_dfn3(frames: usize) -> TractResult<()> {
-    // Thresholds that always run both decoder stages: the cost while someone is talking. With
-    // defaults, pure noise is detected and both decoders are skipped, which flatters DFN3.
-    let r_params = RuntimeParams::default_with_ch(1).with_thresholds(-1000.0, 1000.0, 1000.0);
-    let mut df = DfTract::new(DfParams::default(), &r_params)?;
-    let hop = df.hop_size;
+fn bench_embedded(frames: usize) -> Result<(), String> {
+    let t = Instant::now();
+    let net = Net::shared()?;
+    let load_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut enh = Enhancer::new(net);
     let mut rng = Rng(1);
-    let noisy = Array2::from_shape_fn((1, hop), |_| rng.next_f32() * 0.1);
-    let mut enh = Array2::<f32>::zeros((1, hop));
+    let noisy: Vec<f32> = (0..HOP).map(|_| rng.next_f32() * 0.1).collect();
+    let mut out = vec![0f32; HOP];
     for _ in 0..WARMUP {
-        df.process(noisy.view(), enh.view_mut())?;
+        enh.process_hop(&noisy, &mut out)?;
     }
     let t = Instant::now();
     for _ in 0..frames {
-        df.process(noisy.view(), enh.view_mut())?;
+        enh.process_hop(&noisy, &mut out)?;
     }
-    report("DeepFilterNet3 (48k, full)", frames, t.elapsed().as_secs_f64());
+    report("embedded baseline (16k)", frames, t.elapsed().as_secs_f64());
+    println!("{:<28} load {load_ms:.0} ms  (window + rfft + model + irfft)", "");
     Ok(())
 }
 
@@ -78,7 +78,7 @@ fn meta_usize(meta: &HashMap<String, String>, key: &str) -> TractResult<usize> {
         .map_err(|e| TractError::msg(format!("{key}: {e}")))
 }
 
-fn bench_dpdfnet(path: &str, frames: usize) -> TractResult<()> {
+fn bench_onnx(path: &str, frames: usize) -> TractResult<()> {
     let onnx = tract_onnx::onnx();
     let proto = onnx.proto_model_for_path(path)?;
     let meta: HashMap<String, String> =
@@ -102,7 +102,8 @@ fn bench_dpdfnet(path: &str, frames: usize) -> TractResult<()> {
     let mut checksum = 0f64;
     let mut last = Tensor::default();
     for _ in 0..WARMUP {
-        let input: Tensor = Array4::from_shape_fn((1, 1, bins, 2), |_| rng.next_f32()).into();
+        let input: Tensor =
+            tract_ndarray::Array4::from_shape_fn((1, 1, bins, 2), |_| rng.next_f32()).into();
         let mut out = model.run(tvec!(input.into_tvalue(), state.into_tvalue()))?;
         state = out.remove(1).into_tensor();
         last = out.remove(0).into_tensor();
@@ -110,7 +111,8 @@ fn bench_dpdfnet(path: &str, frames: usize) -> TractResult<()> {
     }
     let first: Vec<f32> = last.as_slice::<f32>()?.iter().take(3).copied().collect();
 
-    let input: Tensor = Array4::from_shape_fn((1, 1, bins, 2), |_| rng.next_f32()).into();
+    let input: Tensor =
+        tract_ndarray::Array4::from_shape_fn((1, 1, bins, 2), |_| rng.next_f32()).into();
     let t = Instant::now();
     for _ in 0..frames {
         let mut out = model.run(tvec!(input.clone().into_tvalue(), state.into_tvalue()))?;
@@ -123,13 +125,13 @@ fn bench_dpdfnet(path: &str, frames: usize) -> TractResult<()> {
     Ok(())
 }
 
-fn main() -> TractResult<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let frames: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(2000);
     println!("frames={frames} (each = 10 ms of audio), single thread");
-    bench_dfn3(frames)?;
+    bench_embedded(frames)?;
     for path in args {
-        if let Err(e) = bench_dpdfnet(&path, frames) {
+        if let Err(e) = bench_onnx(&path, frames) {
             println!("{path}: FAILED: {e:?}");
         }
     }

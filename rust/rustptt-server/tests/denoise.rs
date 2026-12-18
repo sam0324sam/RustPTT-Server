@@ -115,7 +115,7 @@ async fn noise_is_suppressed_and_stream_framing_kept() {
         got.push(opus);
     }
 
-    // DeepFilterNet3 needs a few frames to adapt; judge the second half.
+    // The denoiser needs a few frames to adapt; judge the second half.
     let input = avg(&levels_dbfs(&sent)[25..]);
     let output = avg(&levels_dbfs(&got)[25..]);
     assert!(output < input - 15.0, "noise not suppressed: input {input:.1} dBFS, output {output:.1} dBFS");

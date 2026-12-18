@@ -23,7 +23,7 @@ pub struct Config {
     pub max_probes: usize,
     pub max_probes_per_ip: usize,
     pub allow_ping: bool,
-    /// Server-side DeepFilterNet3 denoising (`RUSTPTT_DENOISE_ENABLED`); needs the `denoise`
+    /// Server-side DPDFNet denoising (`RUSTPTT_DENOISE_ENABLED`); needs the `denoise`
     /// build feature. The model settings are read by rustptt-denoise (`RUSTPTT_DENOISE_*`).
     pub denoise: bool,
     /// Denoise worker threads (`RUSTPTT_DENOISE_WORKERS`); 0 = CPU count clamped to 2..=16.

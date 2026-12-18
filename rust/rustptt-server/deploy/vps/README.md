@@ -8,7 +8,7 @@ under systemd.
 
 | Item | Location |
 | --- | --- |
-| Static musl binary, DeepFilterNet3 denoise built in, no runtime libraries | `/usr/local/bin/rustptt-server` |
+| Static musl binary, DPDFNet denoise built in, no runtime libraries | `/usr/local/bin/rustptt-server` |
 | Settings: port, server password, denoise options | `/etc/rustptt-server/rustptt-server.env` (0600 root) |
 | State: TLS certificate, SuperUser hash, channels | `/var/lib/rustptt-server/rustptt-server.json` (0600 rustptt) |
 | Service: user `rustptt`, hardened, restarts on failure | `rustptt-server.service` |

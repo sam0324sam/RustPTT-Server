@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Build Rust DeepFilterNet3-LL server denoiser (librustptt_denoise.so)
+# Stage 1: Build Rust DPDFNet server denoiser (librustptt_denoise.so)
 FROM rust:bookworm AS rust-builder
 
 ARG RUST_TARGET_CPU=x86-64
@@ -13,6 +13,7 @@ WORKDIR /src/rust/rustptt-denoise
 COPY rust/rustptt-denoise/Cargo.toml ./Cargo.toml
 COPY rust/rustptt-denoise/src ./src
 COPY rust/rustptt-denoise/include ./include
+COPY rust/rustptt-denoise/models ./models
 
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
@@ -90,9 +91,7 @@ RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh && ldconfig \
     && ! ldd /usr/lib/librustptt_denoise.so | grep -q "not found"
 
 ENV RUSTPTT_DENOISE_ENABLED=true
-ENV RUSTPTT_DENOISE_ATTEN_LIMIT_DB=30
 ENV RUSTPTT_DENOISE_BITRATE=32000
-ENV RUSTPTT_DENOISE_POST_FILTER=0.0
 
 VOLUME ["/data"]
 EXPOSE 64738/tcp 64738/udp

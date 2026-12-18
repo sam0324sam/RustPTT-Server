@@ -1,6 +1,6 @@
 //! Runs a recording through the server's voice path, as a real call would:
 //! client Opus encode (40 kbps VOIP, 20 ms, the app default) -> rustptt_denoise::Speaker
-//! (decode, DeepFilterNet3, leveler, re-encode) -> decode.
+//! (decode, DPDFNet, leveler, re-encode) -> decode.
 //!
 //! Usage: denoise_file IN.f32 OUT.f32 [--bypass]
 //!   IN/OUT are raw 48 kHz mono f32le. --bypass skips the server entirely (client Opus only),
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bypass = args.iter().any(|a| a == "--bypass");
 
     let bytes = std::fs::read(inp)?;
-    let pcm: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let pcm: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
 
     let mut err = 0;
     let enc = unsafe { opus_encoder_create(SR, 1, OPUS_APPLICATION_VOIP, &mut err) };

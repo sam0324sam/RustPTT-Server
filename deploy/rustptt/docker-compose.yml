@@ -1,4 +1,4 @@
-# RustPTT-Server NAS deployment (cellular power-save profile + server-side DeepFilterNet3).
+# RustPTT-Server NAS deployment (cellular power-save profile + server-side DPDFNet).
 #
 # Drop-in replacement for mumblevoip/mumble-server: same /data volume and MUMBLE_CONFIG_* variables.
 # Use the :avx2 tag on CPUs with AVX2. See README.md in this directory before switching over.
@@ -17,7 +17,7 @@ services:
       # (timeout - 30) / 2 = 285s here. Must stay >= 270 (120s base, 2 missed pings).
       # Stock Mumble default is 30, the old NAS profile used 75.
       MUMBLE_CONFIG_TIMEOUT: "600"
-      # Server-side DeepFilterNet3 denoise (set to "false" to forward voice untouched).
+      # Server-side DPDFNet denoise (set to "false" to forward voice untouched).
       RUSTPTT_DENOISE_ENABLED: "true"
     volumes:
       - ./data:/data

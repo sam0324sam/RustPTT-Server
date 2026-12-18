@@ -327,7 +327,7 @@ add_subdirectory(database)
 
 target_link_libraries(mumble_server_lib PUBLIC mumble_server_database)
 
-option(RUSTPTT_SERVER_DENOISE "Enable Rust DeepFilterNet3-LL server-side voice denoising" OFF)
+option(RUSTPTT_SERVER_DENOISE "Enable Rust DPDFNet server-side voice denoising" OFF)
 if(RUSTPTT_SERVER_DENOISE)
 	set(RUSTPTT_DENOISE_LIB "${CMAKE_SOURCE_DIR}/rust/rustptt-denoise/target/release/librustptt_denoise.so" CACHE FILEPATH "Path to librustptt_denoise.so")
 	target_compile_definitions(mumble_server_lib PRIVATE RUSTPTT_SERVER_DENOISE=1)

@@ -15,7 +15,7 @@ name = "rustptt-server"
 path = "src/main.rs"
 
 [features]
-# Server-side DeepFilterNet3 denoising (as in the C++ server). Needs libopus to link
+# Server-side DPDFNet denoising (as in the C++ server). Needs libopus to link
 # (Debian: libopus-dev); without it voice is relayed unprocessed.
 denoise = ["dep:rustptt-denoise"]
 
@@ -48,8 +48,8 @@ protox = "0.7"
 [dev-dependencies]
 tempfile = "3"
 
-# Build dependencies like release in debug/test builds: DeepFilterNet3 (tract) is unusably slow
-# unoptimised, and its model optimiser fails ("running pass codegen") with debug assertions on.
+# Build dependencies like release in debug/test builds: tract (DPDFNet) is unusably slow
+# unoptimised, and its model optimiser has failed ("running pass codegen") with debug assertions.
 [profile.dev.package."*"]
 opt-level = 3
 debug-assertions = false

@@ -1,6 +1,6 @@
 use tracing_subscriber::EnvFilter;
 
-// tract allocates on every DeepFilterNet3 hop. musl's malloc halves denoise throughput in the
+// tract allocates on every DPDFNet hop. musl's malloc halves denoise throughput in the
 // static VPS binary; mimalloc restores it there and is ~8% faster than glibc malloc too.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

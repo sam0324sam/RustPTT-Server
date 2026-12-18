@@ -10,25 +10,23 @@ extern "C" {
 #endif
 
 /**
- * Initializes the Rust DeepFilterNet3 server denoiser from environment variables:
+ * Initializes the Rust DPDFNet server denoiser from environment variables:
  *   RUSTPTT_DENOISE_ENABLED (default: true)
- *   RUSTPTT_DENOISE_ATTEN_LIMIT_DB (default: 30.0)
  *   RUSTPTT_DENOISE_BITRATE (default: 32000)
- *   RUSTPTT_DENOISE_POST_FILTER (default: 0.0)
  * Returns 1 if enabled and ready, 0 if disabled or failed.
  */
 int rustptt_denoise_init(void);
 
 /**
- * Decodes an incoming 48 kHz Mumble Opus voice packet, runs DeepFilterNet3
- * neural noise suppression on 10 ms (480-sample) frames + clean speech leveling,
- * and re-encodes to Opus.
+ * Decodes an incoming Mumble Opus voice packet at 16 kHz, runs DPDFNet neural
+ * noise suppression on 10 ms (160-sample) frames + clean speech leveling,
+ * and re-encodes to (wideband) Opus.
  *
  * Returns > 0: byte length written to out_opus.
  * Returns 0: passthrough (denoiser disabled, empty payload, or terminator-only).
  * Returns -2: drop duplicate/out-of-order stale frame (caller should not forward).
  * Returns -1: error (caller should passthrough original payload).
- * If the worker falls >100 ms behind real time, DeepFilterNet3 is skipped for the rest of the
+ * If the worker falls >100 ms behind real time, DPDFNet is skipped for the rest of the
  * utterance but packets are still re-encoded (return > 0).
  */
 ptrdiff_t rustptt_denoise_opus_packet(
@@ -42,7 +40,7 @@ ptrdiff_t rustptt_denoise_opus_packet(
 );
 
 /**
- * Releases per-session DeepFilterNet3 and Opus codec state when a user disconnects.
+ * Releases per-session DPDFNet and Opus codec state when a user disconnects.
  */
 void rustptt_denoise_remove_session(uint32_t session_id);
 

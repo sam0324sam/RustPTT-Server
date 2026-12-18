@@ -4,7 +4,7 @@
 # All build output lives in three fixed Docker volumes, so it stays in one place and is easy to
 # measure and clean. Nothing is written to target/ folders in the working tree.
 #   rustptt-cargo-registry  downloaded crates
-#   rustptt-cargo-git       git dependencies (DeepFilterNet)
+#   rustptt-cargo-git       git dependencies
 #   rustptt-target          build output of every crate (shared CARGO_TARGET_DIR)
 # Incremental caches are off and debug builds keep only line tables (enough for backtraces); the
 # two together keep debug output to a fraction of cargo's default size.
