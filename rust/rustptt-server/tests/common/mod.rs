@@ -24,6 +24,7 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         data_dir: dir.to_path_buf(),
         superuser_password: Some(SU_PASSWORD.into()),
+        denoise: false, // tests/denoise.rs turns it on
         ..Config::default()
     }
 }

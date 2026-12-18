@@ -1,6 +1,8 @@
 # Build context for rust/rustptt-server/Dockerfile (BuildKit picks this file over the root
-# .dockerignore): only the proto and this crate are needed.
+# .dockerignore): only the proto, this crate and the denoise library are needed.
 *
 !src/Mumble.proto
 !rust/rustptt-server
+!rust/rustptt-denoise
 rust/rustptt-server/target
+rust/rustptt-denoise/target

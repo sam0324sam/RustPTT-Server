@@ -80,6 +80,14 @@ pub fn build_opus(target: u8, seq: u64, opus: &[u8], terminator: bool) -> Vec<u8
     out
 }
 
+/// The client packet `p` with its Opus payload replaced (denoised); target, sequence number,
+/// terminator flag and positional trailer are kept.
+pub fn replace_opus(p: &OpusPacket<'_>, opus: &[u8]) -> Vec<u8> {
+    let mut out = build_opus(p.target, p.seq, opus, p.terminator);
+    out.extend_from_slice(p.trailer);
+    out
+}
+
 /// Legacy unencrypted server-info ping (used by server lists and the Docker healthcheck):
 /// 12-byte request `[0u32][ident u64]`, 24-byte reply
 /// `[version u32][ident u64][users u32][max_users u32][bandwidth u32]`, all big-endian.
@@ -119,6 +127,17 @@ mod tests {
         let p = parse_opus(&pkt).unwrap();
         assert!(p.terminator);
         assert!(p.opus.is_empty());
+    }
+
+    #[test]
+    fn replace_opus_keeps_header_flags_and_trailer() {
+        let mut pkt = build_opus(0, 300, &[9; 20], true);
+        pkt.extend_from_slice(&[7, 7, 7]); // positional trailer
+        let p = parse_opus(&pkt).unwrap();
+        let out = replace_opus(&p, &[1, 2, 3]);
+        let q = parse_opus(&out).unwrap();
+        assert_eq!((q.target, q.seq, q.terminator), (0, 300, true));
+        assert_eq!((q.opus, q.trailer), (&[1u8, 2, 3][..], &[7u8, 7, 7][..]));
     }
 
     #[test]

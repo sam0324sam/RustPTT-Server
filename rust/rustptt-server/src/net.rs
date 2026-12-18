@@ -45,7 +45,21 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
     let (tcp, udp) = bind(cfg.bind).await?;
     let addr = tcp.local_addr()?;
     let udp = Arc::new(udp);
-    let server = Arc::new(Server::new(cfg, state, store, udp.clone())?);
+    #[allow(unused_mut)]
+    let mut server = Server::new(cfg, state, store, udp.clone())?;
+    if server.cfg.denoise {
+        #[cfg(feature = "denoise")]
+        {
+            let (dcfg, workers, udp) = (rustptt_denoise::DenoiseConfig::from_env(), server.cfg.denoise_workers, udp.clone());
+            match tokio::task::spawn_blocking(move || crate::denoise::DenoisePool::start(dcfg, workers, udp)).await? {
+                Ok(pool) => server.denoise = Some(pool),
+                Err(e) => warn!("denoise disabled, relaying voice unprocessed: {e}"),
+            }
+        }
+        #[cfg(not(feature = "denoise"))]
+        info!("built without the denoise feature: relaying voice unprocessed");
+    }
+    let server = Arc::new(server);
     let shutdown = CancellationToken::new();
     info!(
         %addr,

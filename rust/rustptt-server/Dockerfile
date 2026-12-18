@@ -4,24 +4,32 @@
 # Multi-arch: the build stage runs natively and cross-compiles for arm64.
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
 ARG TARGETARCH
+# libopus for server-side denoising (the `denoise` feature), for the target architecture.
 RUN if [ "$TARGETARCH" = arm64 ]; then \
-        apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-        && rm -rf /var/lib/apt/lists/* && rustup target add aarch64-unknown-linux-gnu; \
-    fi
+        dpkg --add-architecture arm64 && apt-get update \
+        && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross libopus-dev:arm64 \
+        && rustup target add aarch64-unknown-linux-gnu; \
+    else \
+        apt-get update && apt-get install -y --no-install-recommends libopus-dev; \
+    fi && rm -rf /var/lib/apt/lists/*
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 WORKDIR /src
 COPY src/Mumble.proto src/Mumble.proto
+COPY rust/rustptt-denoise rust/rustptt-denoise
 COPY rust/rustptt-server rust/rustptt-server
 WORKDIR /src/rust/rustptt-server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/rust/rustptt-server/target,id=rs-target-$TARGETARCH \
     case "$TARGETARCH" in arm64) T=aarch64-unknown-linux-gnu ;; *) T=x86_64-unknown-linux-gnu ;; esac \
-    && cargo build --release --locked --target "$T" \
+    && cargo build --release --locked --features denoise --target "$T" \
     && cp "target/$T/release/rustptt-server" /rustptt-server
 
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10000 --home-dir /data rustptt \
+RUN apt-get update && apt-get install -y --no-install-recommends libopus0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10000 --home-dir /data rustptt \
     && mkdir -p /data && chown rustptt /data
 COPY --from=build /rustptt-server /usr/local/bin/rustptt-server
 USER rustptt

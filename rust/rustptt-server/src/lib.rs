@@ -4,6 +4,8 @@
 
 pub mod config;
 pub mod crypt;
+#[cfg(feature = "denoise")]
+pub mod denoise;
 pub mod net;
 pub mod proto;
 pub mod server;

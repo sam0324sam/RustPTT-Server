@@ -23,6 +23,11 @@ pub struct Config {
     pub max_probes: usize,
     pub max_probes_per_ip: usize,
     pub allow_ping: bool,
+    /// Server-side DeepFilterNet3 denoising (`RUSTPTT_DENOISE_ENABLED`); needs the `denoise`
+    /// build feature. The model settings are read by rustptt-denoise (`RUSTPTT_DENOISE_*`).
+    pub denoise: bool,
+    /// Denoise worker threads (`RUSTPTT_DENOISE_WORKERS`); 0 = CPU count clamped to 2..=16.
+    pub denoise_workers: usize,
 }
 
 impl Default for Config {
@@ -40,6 +45,8 @@ impl Default for Config {
             max_probes: 64,
             max_probes_per_ip: 4,
             allow_ping: true,
+            denoise: true,
+            denoise_workers: 0,
         }
     }
 }
@@ -84,6 +91,10 @@ impl Config {
                 cfg.superuser_password = Some(v).filter(|s| !s.is_empty());
             } else if k == "RUSTPTT_DATA_DIR" {
                 cfg.data_dir = PathBuf::from(v);
+            } else if k == "RUSTPTT_DENOISE_ENABLED" {
+                cfg.denoise = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+            } else if k == "RUSTPTT_DENOISE_WORKERS" {
+                cfg.denoise_workers = v.parse::<usize>()?.min(32);
             }
         }
         cfg.bind = format!("{host}:{port}").parse()?;

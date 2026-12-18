@@ -252,6 +252,19 @@ pub enum Flow {
     Close(&'static str),
 }
 
+/// Sends a relayed voice packet to one receiver: encrypted UDP if its UDP path is active,
+/// otherwise tunnelled over TCP. Safe to call from any thread (the denoise workers use it).
+pub(crate) fn deliver_voice(udp: &UdpSocket, to: &Client, packet: &[u8]) {
+    if to.udp_active.load(Ordering::Relaxed) {
+        if let Some(addr) = *to.udp_addr.lock().unwrap() {
+            let enc = to.crypt.lock().unwrap().encrypt(packet);
+            let _ = udp.try_send_to(&enc, addr);
+            return;
+        }
+    }
+    to.send_voice(tunnel_frame(packet));
+}
+
 pub struct Server {
     pub cfg: Config,
     pub epoch: Instant,
@@ -259,6 +272,9 @@ pub struct Server {
     store: Store,
     pub udp: Arc<UdpSocket>,
     udp_map: Mutex<HashMap<SocketAddr, Arc<Client>>>,
+    /// Set once at startup when server-side denoising is built in, enabled and its model loaded.
+    #[cfg(feature = "denoise")]
+    pub(crate) denoise: Option<crate::denoise::DenoisePool>,
 }
 
 impl Server {
@@ -280,7 +296,17 @@ impl Server {
             store,
             udp,
             udp_map: Mutex::new(HashMap::new()),
+            #[cfg(feature = "denoise")]
+            denoise: None,
         })
+    }
+
+    /// Drops a speaker's denoise state (disconnected or replaced session).
+    fn forget_speaker(&self, _session: u32) {
+        #[cfg(feature = "denoise")]
+        if let Some(pool) = &self.denoise {
+            pool.forget(_session);
+        }
     }
 
     fn persist(&self, w: &mut World) {
@@ -319,6 +345,7 @@ impl Server {
         match conn.phase {
             Phase::Authed(u) => {
                 info!(session = client.session, name = %u.name, "disconnected: {reason}");
+                self.forget_speaker(client.session);
                 w.broadcast(&frame(
                     MsgType::UserRemove,
                     &mp::UserRemove { session: client.session, ..Default::default() },
@@ -437,6 +464,7 @@ impl Server {
             info!(old = old.session, new = client.session, name = %name, peer = %client.peer, "newer login replaces session");
             w.conns.remove(&old.session);
             self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, &old));
+            self.forget_speaker(old.session);
             old.send(frame(
                 MsgType::UserRemove,
                 &mp::UserRemove { session: old.session, reason: Some(REPLACED_REASON.into()), ..Default::default() },
@@ -746,6 +774,19 @@ impl Server {
                 _ => return, // whisper/shout targets are not supported
             }
         };
+        #[cfg(feature = "denoise")]
+        if let Some(pool) = &self.denoise {
+            let Some(p) = voice::parse_opus(packet) else { return };
+            if receivers.is_empty() {
+                // Nobody listening: skip the neural work, but end the utterance cleanly.
+                if p.terminator {
+                    pool.end_utterance(sender.session);
+                }
+            } else {
+                pool.submit(sender.session, packet.to_vec(), p.terminator, receivers);
+            }
+            return;
+        }
         if receivers.is_empty() {
             return;
         }
@@ -756,14 +797,7 @@ impl Server {
     }
 
     fn deliver_voice(&self, to: &Arc<Client>, packet: &[u8]) {
-        if to.udp_active.load(Ordering::Relaxed) {
-            if let Some(addr) = *to.udp_addr.lock().unwrap() {
-                let enc = to.crypt.lock().unwrap().encrypt(packet);
-                let _ = self.udp.try_send_to(&enc, addr);
-                return;
-            }
-        }
-        to.send_voice(tunnel_frame(packet));
+        deliver_voice(&self.udp, to, packet);
     }
 
     /// Handles one UDP datagram.

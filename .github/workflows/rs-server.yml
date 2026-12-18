@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - 'rust/rustptt-server/**'
+      - 'rust/rustptt-denoise/**'
       - 'src/Mumble.proto'
       - '.github/workflows/rs-server.yml'
   workflow_dispatch:
@@ -27,8 +28,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/rustptt-server
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopus-dev
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked --features denoise -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked --features denoise
 
   docker:
     needs: test
