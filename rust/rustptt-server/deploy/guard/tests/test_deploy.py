@@ -177,8 +177,9 @@ class UpTest(unittest.TestCase):
         self.up()
         self.up()
         s = self.api.state()
-        for kind in ("vpc", "vswitch", "sg", "disk", "eip", "instance", "keypair"):
+        for kind in ("vpc", "vswitch", "sg", "eip", "instance", "keypair"):
             self.assertEqual(len(s[kind]), 1, kind)
+        self.assertEqual(len([d for d in s["disk"].values() if d["Type"] == "data"]), 1)
         st = store.load(self.data, "s1")
         self.assertEqual(st.deployed_instance_id, st.instance_id)
         self.assertNotEqual(st.instance_id, "")
@@ -188,6 +189,19 @@ class UpTest(unittest.TestCase):
         installs = [" ".join(a) for a, _ in self.runs.calls if "install.sh" in " ".join(a)]
         self.assertEqual(["--format-new-disk" in i for i in installs], [True, False])
         self.assertEqual(self.runs.calls[0][0][0], "ssh")
+        self.assertFalse(store.load(self.data, "s1").disk_needs_format)
+
+    def test_format_flag_survives_a_failed_install(self):
+        self.seed()
+        self.runs = Runs(rc=1, stderr="boom")
+        with self.assertRaises(deploy.DeployError):
+            self.up()
+        self.assertTrue(store.load(self.data, "s1").disk_needs_format)
+        self.runs = Runs()
+        self.up()  # the disk is no longer "new", but it was never formatted: the rerun must still ask for it
+        install = [" ".join(a) for a, _ in self.runs.calls if "install.sh" in " ".join(a)][0]
+        self.assertIn("--format-new-disk", install)
+        self.assertFalse(store.load(self.data, "s1").disk_needs_format)
 
 
 if __name__ == "__main__":

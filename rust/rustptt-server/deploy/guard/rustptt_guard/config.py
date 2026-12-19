@@ -19,7 +19,7 @@ class SiteConfig:
     image_id: str | None = None
     image_name_pattern: str = "debian_13_*x64*"
     disk_size_gb: int = 20
-    disk_category: str = "cloud_essd"
+    disk_category: str = "cloud_efficiency"
     eip_bandwidth_mbps: int = 5
     port: int = 64738
     ssh_user: str = "root"

@@ -18,6 +18,7 @@ class SiteState:
     billing: str = ""
     deployed_instance_id: str = ""
     missing_streak: int = 0
+    disk_needs_format: bool = False  # set when the disk is created, cleared after the first good install
 
 
 def load(data_dir, name) -> SiteState:

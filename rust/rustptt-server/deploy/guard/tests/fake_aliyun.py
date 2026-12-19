@@ -57,14 +57,23 @@ def describe(kind):
     _, idf, outer, inner, idp = KINDS[kind]
 
     def h(st, p):
+        out = h2(st, p)
+        for r in st[kind].values():  # vpc / vswitch become Available one describe after creation
+            if r.get("Status") == "Pending":
+                r["Status"] = "Available"
+        return out
+
+    def h2(st, p):
         want = p.get(idp)
         if want and want.startswith("["):
             want = json.loads(want)
         elif want:
             want = [want]
         t = tags(p)
-        items = [r for r in st[kind].values()
-                 if (not want or r[idf] in want) and all(r["Tags"].get(k) == v for k, v in t.items())]
+        dt = p.get("DiskType", "all")
+        items = [json.loads(json.dumps(r)) for r in st[kind].values()
+                 if (not want or r[idf] in want) and all(r["Tags"].get(k) == v for k, v in t.items())
+                 and dt in ("all", r.get("Type", dt))]
         return {outer: {inner: items}}
     return h
 
@@ -72,10 +81,14 @@ def describe(kind):
 def create_instance(st, p):
     if p.get("InstanceType") in st["faults"].get("no_stock", []):
         raise Fail("OperationDenied.NoStock")
+    if "VSwitchId" in p and get(st, "vswitch", p["VSwitchId"])["Status"] != "Available":
+        raise Fail("IncorrectVSwitchStatus")
     extra = {k: p.get(k) for k in ("UserData", "KeyPairName", "ImageId", "SecurityGroupId", "VSwitchId",
-                                   "SpotInterruptionBehavior")}
+                                   "SpotInterruptionBehavior", "SystemDisk.Category")}
     r = create(st, "instance", p, Status="Stopped", InstanceType=p.get("InstanceType"),
                SpotStrategy=p.get("SpotStrategy", "NoSpot"), **extra)
+    # like the real service: the system disk carries the instance's tags
+    create(st, "disk", p, Type="system", Status="In_use", InstanceId=r["InstanceId"], DeleteWithInstance=True)
     return {"InstanceId": r["InstanceId"]}
 
 
@@ -133,11 +146,12 @@ def unassociate_eip(st, p):
 
 
 def authorize_sg(st, p):
-    rule = {k: p.get(k) for k in ("IpProtocol", "PortRange", "SourceCidrIp")}
     rules = get(st, "sg", p["SecurityGroupId"]).setdefault("Rules", [])
-    if rule in rules:
-        raise Fail("InvalidPermission.Duplicate")
-    rules.append(rule)
+    for n in range(1, 21):
+        if f"Permissions.{n}.IpProtocol" in p:
+            rule = {k: p.get(f"Permissions.{n}.{k}") for k in ("IpProtocol", "PortRange", "SourceCidrIp")}
+            if rule not in rules:  # a duplicate succeeds and adds nothing, like the real service
+                rules.append(rule)
     return {}
 
 
@@ -151,28 +165,51 @@ def tag_resources(st, p):
     return {}
 
 
-def simple_create(kind, key, **extra):
+def simple_create(kind, key, **fixed):
     def h(st, p):
-        return {key: create(st, kind, p, **{k: p.get(v) for k, v in extra.items()})[KINDS[kind][1]]}
+        return {key: create(st, kind, p, **fixed)[KINDS[kind][1]]}
     return h
+
+
+def import_key_pair(st, p):
+    if not p.get("PublicKeyBody", "").startswith(("ssh-rsa", "ecdsa-")):  # the real service has no ed25519
+        raise Fail("InvalidPublicKeyBody.Malformed")
+    return simple_create("keypair", "KeyPairName")(st, p)
+
+
+def needs_vpc(st, p):
+    if get(st, "vpc", p["VpcId"])["Status"] != "Available":
+        raise Fail("IncorrectVpcStatus")
+
+
+def describe_images(st, p):
+    """120 decoys, then Debian images: the newest matching one sits on page 2. ImageName is NOT filtered."""
+    imgs = [{"ImageId": f"u{i}", "ImageName": f"ubuntu_22_{i}_x64", "CreationTime": "2026-01-01T00:00Z"} for i in range(110)]
+    imgs += [{"ImageId": "deb13-old", "ImageName": "debian_13_5_x64_20G_alibase_20260101.vhd", "CreationTime": "2026-01-01T00:00Z"},
+             {"ImageId": "deb12-new", "ImageName": "debian_12_9_x64_20G_alibase_20260701.vhd", "CreationTime": "2026-07-01T00:00Z"},
+             {"ImageId": "deb13-new", "ImageName": "debian_13_5_x64_20G_alibase_20260601.vhd", "CreationTime": "2026-06-01T00:00Z"}]
+    size, n = int(p.get("PageSize", 10)), int(p.get("PageNumber", 1))
+    return {"TotalCount": len(imgs), "Images": {"Image": imgs[(n - 1) * size:n * size]}}
 
 
 ACTIONS = {
     "DescribeInstances": describe("instance"), "CreateInstance": create_instance,
     "StartInstance": start_instance, "DeleteInstance": delete_instance,
     "CreateDisk": lambda st, p: {"DiskId": create(st, "disk", p, Size=p.get("Size"), Status="Available",
-                                                  InstanceId="")["DiskId"]},
+                                                  InstanceId="", Type="data",
+                                                  DiskCategory=p.get("DiskCategory"))["DiskId"]},
     "DescribeDisks": describe("disk"), "AttachDisk": attach_disk, "DetachDisk": detach_disk,
     "ModifyDiskAttribute": modify_disk,
     "AllocateEipAddress": allocate_eip, "DescribeEipAddresses": describe("eip"),
     "AssociateEipAddress": associate_eip, "UnassociateEipAddress": unassociate_eip,
-    "CreateVpc": simple_create("vpc", "VpcId"), "DescribeVpcs": describe("vpc"),
-    "CreateVSwitch": simple_create("vswitch", "VSwitchId"), "DescribeVSwitches": describe("vswitch"),
-    "CreateSecurityGroup": simple_create("sg", "SecurityGroupId"), "DescribeSecurityGroups": describe("sg"),
+    "CreateVpc": simple_create("vpc", "VpcId", Status="Pending"), "DescribeVpcs": describe("vpc"),
+    "CreateVSwitch": lambda st, p: needs_vpc(st, p) or simple_create("vswitch", "VSwitchId", Status="Pending")(st, p),
+    "DescribeVSwitches": describe("vswitch"),
+    "CreateSecurityGroup": lambda st, p: needs_vpc(st, p) or simple_create("sg", "SecurityGroupId")(st, p),
+    "DescribeSecurityGroups": describe("sg"),
     "AuthorizeSecurityGroup": authorize_sg,
-    "ImportKeyPair": simple_create("keypair", "KeyPairName"), "DescribeKeyPairs": describe("keypair"),
-    "DescribeImages": lambda st, p: {"Images": {"Image": [
-        {"ImageId": "debian_13_x64_fake.vhd", "ImageName": "debian_13_5_x64_20G_alibase.vhd"}]}},
+    "ImportKeyPair": import_key_pair, "DescribeKeyPairs": describe("keypair"),
+    "DescribeImages": describe_images,
     "TagResources": tag_resources,
 }
 

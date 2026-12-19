@@ -23,7 +23,7 @@ class DeployError(Exception):
 
 
 def http_get(url) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "rustptt-guard", "Accept": "application/octet-stream, application/json"})
+    req = urllib.request.Request(url, headers={"User-Agent": "rustptt-guard"})
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.read()
 

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from . import config, deploy, provision, store
-from .cloud import Aliyun
+from .cloud import Aliyun, CloudError
 from .notify import Notifier
 
 log = logging.getLogger("rustptt_guard")
@@ -24,16 +24,19 @@ def up(cfg, secrets, data_dir, cloud, notifier, *, run=subprocess.run, http_get=
     started = time.time()
     st = store.load(data_dir, cfg.name)
     keys = provision.ensure_keys(data_dir, cfg.name)
-    new_disk = provision.ensure_base(cloud, cfg, st)
+    provision.ensure_base(cloud, cfg, st, sleep=sleep)
     provision.write_known_hosts(keys, st.eip_ip)
     store.save(data_dir, cfg.name, st)
+    provision.ensure_keypair(cloud, cfg, keys)
     if not provision.adopt_instance(cloud, cfg, st):
         provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg))
         store.save(data_dir, cfg.name, st)
     provision.attach_and_start(cloud, st, sleep=sleep)
     bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
-    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, format_new_disk=new_disk,
+    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, format_new_disk=st.disk_needs_format,
                    import_seed=True, run=run, sleep=sleep)
+    st.disk_needs_format = False  # only after a good install: a crash before this must still format on the rerun
+    store.save(data_dir, cfg.name, st)
     if not wait_ping(ping, st.eip_ip, cfg.port, sleep):
         raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
     st.deployed_instance_id = st.instance_id
@@ -66,7 +69,7 @@ def main(argv=None):
         cloud = Aliyun(cfg.region, env)
         notifier = Notifier(secrets.telegram_token, secrets.telegram_chat_id, data_dir)
         up(cfg, secrets, data_dir, cloud, notifier)
-    except (config.ConfigError, deploy.DeployError, TimeoutError) as e:
+    except (config.ConfigError, deploy.DeployError, CloudError, TimeoutError) as e:
         sys.exit(f"error: {e}")
 
 
