@@ -239,6 +239,18 @@ reinstall --server-password ci-test || echo "info reinstall (command=) failed"
 run_via=remote_docker run_checks <<'EOF'
 check "command= key does not count: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'forced command' /tmp/ssh-install.log"
 EOF
+# d) Leading blanks must not hide a forced command.
+remote_docker "sed 's/^/   command=\"echo please login as debian\" /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
+reinstall --server-password ci-test || echo "info reinstall (blank command=) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "leading-space command= key: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'forced command' /tmp/ssh-install.log"
+EOF
+# e) An option sshd rejects (typo) makes the line useless even though ssh-keygen reads the key.
+remote_docker "sed 's/^/no-ptty /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
+reinstall --server-password ci-test || echo "info reinstall (no-ptty) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "no-ptty typo key: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q \"unknown option 'no-ptty'\" /tmp/ssh-install.log"
+EOF
 remote_docker "mv -f /root/authorized_keys.aside /root/.ssh/authorized_keys" || true
 reinstall --server-password ci-test || echo "info reinstall (keys) failed"
 run_via=remote_docker run_checks <<'EOF'
