@@ -184,7 +184,15 @@ journalctl -u rustptt-server -f        # 即時 log（含降噪統計）
 nano /etc/rustptt-server/rustptt-server.env && systemctl restart rustptt-server
 ```
 
-伺服器每 300 秒在 log 印一行 `status:`，所有數字都是這 300 秒內的增量，沒有人登入時不印：
+伺服器每 300 秒在 log 印一行 `status:`，除了 `users`／`udp`／`tcp` 是當下人數，其餘都是這 300 秒內的增量；沒有人登入時不印：
+
+```bash
+journalctl -u rustptt-server | grep status:                                  # 每 300 秒的狀態行
+journalctl -u rustptt-server | grep -E 'voice path switched|crypt resync'    # 語音路徑切換、加密重新同步
+journalctl -u rustptt-server | grep 'UDP address learned'                    # 學到新的 UDP 位址
+```
+
+範例：
 
 ```
 status: users=2 udp=1 tcp=1 voice_dropped=0 resyncs=0 path_switches=2 denoise_processed=1480 denoise_bypassed=0 denoise_overload_dropped=0
@@ -193,7 +201,7 @@ status: users=2 udp=1 tcp=1 voice_dropped=0 resyncs=0 path_switches=2 denoise_pr
 * `users`：已登入人數；`udp`／`tcp`：目前語音走 UDP 或 TCP 通道的人數。
 * `voice_dropped`：因佇列滿、語音額度用盡或封包過舊而丟掉的語音封包數（對已斷線連線送出的不算）。有人掉包時，下面會多一行 `voice drops: name=… session=… dropped=…` 指出是誰。
 * `resyncs`：加密序號重新同步次數；`path_switches`：語音在 UDP 與 TCP 之間切換的次數。兩者持續偏高通常代表該用戶的網路不穩。
-* `denoise_processed`／`denoise_bypassed`／`denoise_overload_dropped`：降噪處理的封包數、因 CPU 來不及而略過模型的封包數、分片佇列過載而丟棄的封包數；未啟用降噪時為 0。`bypassed` 或 `overload_dropped` 持續不為 0 代表主機算力不足。
+* `denoise_processed`／`denoise_bypassed`／`denoise_overload_dropped`：降噪處理的封包數、因 CPU 來不及而略過模型的封包數、分片佇列過載而丟棄的封包數；未啟用降噪時為 0。`denoise_bypassed` 是近似值，語句開頭重置的那一包可能漏算。`bypassed` 或 `overload_dropped` 持續不為 0 代表主機算力不足。
 
 單一連線的語音路徑切換與加密重新同步各自每 60 秒最多記一行（附被省略的次數），斷線的那行 log 會帶上該連線的 `voice_dropped`、`resyncs`、`path_switches` 總數。
 

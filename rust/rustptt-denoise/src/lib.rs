@@ -579,6 +579,12 @@ impl Speaker {
     pub fn bypassing(&self) -> bool {
         self.0.bypass
     }
+
+    /// Packets of the current utterance handled without the model. It restarts from 0 with each
+    /// utterance (and after the 1.5 s reset), so compare it before and after one `process` call.
+    pub fn bypassed_packets(&self) -> u32 {
+        self.0.stats.bypassed_packets
+    }
 }
 
 // ---- C API (C++ Murmur fork) ----------------------------------------------------------------

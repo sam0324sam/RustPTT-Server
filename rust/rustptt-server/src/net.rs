@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::guard::{ip_key, LogGate, PreAuthGuard};
 use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
-use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, STATUS_INTERVAL, OUT_QUEUE, VOICE_MAX_AGE};
+use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE, STATUS_INTERVAL, VOICE_MAX_AGE};
 use crate::state::Store;
 use crate::tls;
 use std::net::SocketAddr;

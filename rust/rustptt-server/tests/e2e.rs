@@ -570,3 +570,29 @@ async fn status_lines_empty_when_nobody_is_connected() {
     assert!(srv.server.status_lines().is_empty());
     srv.shutdown.cancel();
 }
+
+#[tokio::test]
+async fn status_line_keeps_the_drops_of_a_user_who_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let b = logged_in(srv.addr, "Bob").await;
+    a.expect(MsgType::UserState).await; // Bob joined
+    let bob = srv.server.world.lock().unwrap().conns.values().find(|c| c.client.session == b.session).unwrap().client.clone();
+    // The test runtime is single-threaded and nothing awaits in this loop, so Bob's writer cannot
+    // drain: 25 frames fit the voice budget and 5 are dropped.
+    for _ in 0..30 {
+        bob.send_voice(bytes::Bytes::from_static(&[0u8; 100]));
+    }
+    drop(b);
+    for _ in 0..100 {
+        if srv.server.world.lock().unwrap().conns.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lines = srv.server.status_lines();
+    assert!(lines[0].starts_with("status: users=1 udp=0 tcp=1 voice_dropped=5 "), "unexpected: {lines:?}");
+    assert_eq!(lines.len(), 1, "Bob is gone, so no per-user drop line: {lines:?}");
+    srv.shutdown.cancel();
+}

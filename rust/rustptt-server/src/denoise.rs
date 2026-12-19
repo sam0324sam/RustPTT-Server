@@ -232,10 +232,12 @@ fn denoise_packet<'a>(
             }
         },
     };
+    let bypassed_before = speaker.bypassed_packets();
     match speaker.process(p.seq, p.opus, out) {
         Outcome::Encoded(n) => {
             counters.processed.fetch_add(1, Ordering::Relaxed);
-            if speaker.bypassing() {
+            // Approximate: a packet whose utterance reset inside `process` is not counted.
+            if speaker.bypassed_packets() > bypassed_before {
                 counters.bypassed.fetch_add(1, Ordering::Relaxed);
             }
             Some(Cow::Owned(voice::replace_opus(&p, &out[..n])))

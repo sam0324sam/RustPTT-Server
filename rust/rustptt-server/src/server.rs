@@ -236,7 +236,8 @@ impl Client {
             return false;
         }
         self.path_switches.fetch_add(1, Ordering::Relaxed);
-        let allowed = self.path_gate.lock().unwrap_or_else(PoisonError::into_inner).allow(Instant::now(), LOG_GATE_EVERY);
+        let allowed =
+            self.path_gate.lock().unwrap_or_else(PoisonError::into_inner).allow(Instant::now(), LOG_GATE_EVERY);
         if let Some(suppressed) = allowed {
             let path = if on { "udp" } else { "tcp" };
             info!(session = self.session, peer = %self.peer, path, suppressed, "voice path switched");
@@ -247,7 +248,8 @@ impl Client {
     /// Counts a crypt resync (`by_server`: the server asked the client to resync).
     pub fn note_resync(&self, by_server: bool) {
         self.resyncs.fetch_add(1, Ordering::Relaxed);
-        let allowed = self.resync_gate.lock().unwrap_or_else(PoisonError::into_inner).allow(Instant::now(), LOG_GATE_EVERY);
+        let allowed =
+            self.resync_gate.lock().unwrap_or_else(PoisonError::into_inner).allow(Instant::now(), LOG_GATE_EVERY);
         if let Some(suppressed) = allowed {
             let by = if by_server { "server" } else { "client" };
             info!(session = self.session, by, suppressed, "crypt resync");
@@ -835,15 +837,16 @@ impl Server {
                 total_switches.saturating_sub(std::mem::replace(&mut st.reported_path_switches, total_switches));
             (rows, resyncs, path_switches, std::mem::take(&mut st.retired_voice_dropped))
         };
+        // Taken even when nobody is on, so every interval reports only its own counts.
+        #[cfg(feature = "denoise")]
+        let d = self.denoise.as_ref().map(|p| p.take_counts()).unwrap_or_default();
+        #[cfg(not(feature = "denoise"))]
+        let d = DenoiseCounts::default();
         if rows.is_empty() {
             return Vec::new();
         }
         let udp = rows.iter().filter(|r| r.udp).count();
         let dropped: u64 = rows.iter().map(|r| r.dropped).sum::<u64>() + retired_drops;
-        #[cfg(feature = "denoise")]
-        let d = self.denoise.as_ref().map(|p| p.take_counts()).unwrap_or_default();
-        #[cfg(not(feature = "denoise"))]
-        let d = DenoiseCounts::default();
         let mut lines = vec![format!(
             "status: users={} udp={} tcp={} voice_dropped={} resyncs={} path_switches={} denoise_processed={} denoise_bypassed={} denoise_overload_dropped={}",
             rows.len(),
@@ -1135,7 +1138,9 @@ impl Server {
                 let mut cs = client.crypt.lock().unwrap();
                 match m.client_nonce {
                     Some(nonce) => {
-                        if cs.set_decrypt_iv(&nonce) {
+                        let resynced = cs.set_decrypt_iv(&nonce);
+                        drop(cs); // the crypt lock is on the voice path: never log under it
+                        if resynced {
                             client.note_resync(false);
                         }
                     }
