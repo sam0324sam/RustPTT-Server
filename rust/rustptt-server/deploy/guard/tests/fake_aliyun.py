@@ -79,10 +79,15 @@ def create_instance(st, p):
         raise Fail("OperationDenied.NoStock")
     if "VSwitchId" in p and get(st, "vswitch", p["VSwitchId"])["Status"] != "Available":
         raise Fail("IncorrectVSwitchStatus")
+    token = p.get("ClientToken")
+    if token and token in st.setdefault("tokens", {}):  # the real service: same token, same instance
+        return {"InstanceId": st["tokens"][token]}
     extra = {k: p.get(k) for k in ("UserData", "KeyPairName", "ImageId", "SecurityGroupId", "VSwitchId",
                                    "SpotInterruptionBehavior", "SystemDisk.Category", "SystemDisk.Size")}
-    r = create(st, "instance", p, Status="Stopped", InstanceType=p.get("InstanceType"),
-               SpotStrategy=p.get("SpotStrategy", "NoSpot"), **extra)
+    r = create(st, "instance", p, Status="Stopped", CreationTime=f"2026-01-01T00:{st['n'] + 1:02d}Z", InstanceType=p.get("InstanceType"),
+               SpotStrategy=p.get("SpotStrategy", "NoSpot"), ClientToken=token, **extra)
+    if token:
+        st["tokens"][token] = r["InstanceId"]
     return {"InstanceId": r["InstanceId"]}
 
 

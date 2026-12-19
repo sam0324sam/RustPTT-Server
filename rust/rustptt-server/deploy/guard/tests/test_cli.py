@@ -4,12 +4,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from rustptt_guard import cli, store, watch
-from rustptt_guard.config import SiteConfig
+from rustptt_guard import cli, config, store, watch
+from rustptt_guard.config import Secrets, SiteConfig
 from fake_aliyun import make_api
 
 CONF = "[site]\nregion = cn-x\nzone = cn-x-a\nserver_version = 1.0.0\n"
-ENV = {"ALIBABA_CLOUD_ACCESS_KEY_ID": "kid", "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "ksecret"}
+ENV = {"ALIBABA_CLOUD_ACCESS_KEY_ID": "kid", "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "ksecret",
+       "RUSTPTT_SERVER_PASSWORD": "pw"}
 
 
 class CliTest(unittest.TestCase):
@@ -44,6 +45,34 @@ class CliTest(unittest.TestCase):
             self.assertFalse(store.is_paused(self.data, "s1"))
             with self.assertRaises(SystemExit):
                 cli.main(["pause", "typo"])
+
+    def test_watch_needs_the_server_password(self):
+        with self.assertRaises(config.ConfigError):
+            watch.run(self.conf, self.data, env={k: v for k, v in ENV.items() if "PASSWORD" not in k})
+
+    def test_redeploy_does_not_import_the_seed(self):
+        import hashlib, json
+        from subprocess import CompletedProcess
+        from rustptt_guard import deploy, provision
+        name = "rustptt-server-1.0.0-linux-x86_64"
+        url = f"https://dl.example/{name}.tar.gz"
+        rel = {deploy.release_url("1.0.0"): json.dumps({"assets": [{"name": name + ".tar.gz",
+               "digest": "sha256:" + hashlib.sha256(b"b").hexdigest(), "browser_download_url": url}]}).encode(), url: b"b"}
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(" ".join(argv))
+            return CompletedProcess(argv, 0, "", "")
+        (self.data / "s1").mkdir()
+        (self.data / "s1" / "state-seed.json").write_text("{}")
+        store.save(self.data, "s1", store.SiteState(eip_ip="203.0.113.7"))
+        cfg = SiteConfig(name="s1", region="cn-x", zone="cn-x-a", server_version="1.0.0")
+        cli.redeploy(cfg, Secrets("k", "s", "pw"), self.data, run=run, http_get=rel.__getitem__,
+                     ping=lambda h, p: True, sleep=lambda s: None)
+        installs = [c for c in calls if "install.sh" in c]
+        self.assertEqual(len(installs), 1)
+        self.assertNotIn("--state", installs[0])
+        self.assertFalse(any("state-seed.json" in c and c.startswith("scp") for c in calls))
 
     def test_one_site_failing_does_not_stop_the_others(self):
         seen, sent = [], []

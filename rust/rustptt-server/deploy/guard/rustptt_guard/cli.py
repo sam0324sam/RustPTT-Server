@@ -63,7 +63,9 @@ def redeploy(cfg, secrets, data_dir, *, run=subprocess.run, http_get=deploy.http
 def status_line(cloud, cfg, st, data_dir) -> str:
     try:
         items = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg)).get("Instances", {}).get("Instance", [])
-        inst = items[0]["Status"] if items else "none"
+        inst = provision.pick(items, st)["Status"] if items else "none"
+        if len(items) > 1:
+            inst += f"(+{len(items) - 1} extra)"
     except CloudError as e:
         inst = f"unknown({type(e).__name__})"
     paused = "paused" if store.is_paused(data_dir, cfg.name) else "active"
@@ -96,8 +98,12 @@ def main(argv=None):
             return
         if a.cmd == "status":
             for conf in sorted(Path(config_dir).glob("*.conf")):
-                cfg = config.load_site(config_dir, conf.stem)
-                print(status_line(Aliyun(cfg.region, cloud_env(os.environ)), cfg, store.load(data_dir, cfg.name), data_dir))
+                try:
+                    cfg = config.load_site(config_dir, conf.stem)
+                    print(status_line(Aliyun(cfg.region, cloud_env(os.environ)), cfg, store.load(data_dir, cfg.name),
+                                      data_dir))
+                except config.ConfigError as e:
+                    print(f"{conf.stem}: bad config: {e}")
             return
         cfg = config.load_site(config_dir, a.site)
         if a.cmd == "redeploy":

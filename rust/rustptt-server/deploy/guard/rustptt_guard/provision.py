@@ -1,6 +1,7 @@
 """Create (or reuse, found by tag) the cloud resources, the instance, and bind everything to it."""
 import base64
 import fnmatch
+import hashlib
 import json
 import logging
 import subprocess
@@ -119,6 +120,12 @@ def adopt_instance(cloud, cfg, st) -> bool:
     return inst is not None
 
 
+def pick(items, st):
+    """The site's instance among the tagged ones: the one we already know, else the newest."""
+    known = [i for i in items if i["InstanceId"] == st.instance_id]
+    return known[0] if known else max(items, key=lambda i: (i.get("CreationTime", ""), i["InstanceId"]))
+
+
 def adopt(st, inst) -> None:
     st.instance_id, st.instance_type = inst["InstanceId"], inst.get("InstanceType", st.instance_type)
     st.billing = "spot" if inst.get("SpotStrategy", "NoSpot") != "NoSpot" else "payg"
@@ -154,7 +161,7 @@ def find_image(cloud, cfg) -> str:
     return max(ok, key=lambda i: i.get("CreationTime", ""))["ImageId"]
 
 
-def create_instance(cloud, cfg, st, user_data) -> None:
+def create_instance(cloud, cfg, st, user_data, nonce="") -> None:
     image = cfg.image_id or find_image(cloud, cfg)
     common = dict(ImageId=image, SecurityGroupId=st.sg_id, VSwitchId=st.vswitch_id, KeyPairName=keypair_name(cfg),
                   InstanceName=f"rustptt-{cfg.name}", InternetMaxBandwidthOut=0,
@@ -165,7 +172,10 @@ def create_instance(cloud, cfg, st, user_data) -> None:
     last = NoStock("NoStock", "no instance type configured")
     for itype, billing, extra in plans:
         try:
-            r = cloud.call("ecs", "CreateInstance", InstanceType=itype, **extra, **common)
+            # same nonce, same plan -> same ClientToken: a repeated call returns the instance it already made
+            token = hashlib.sha1(f"{cfg.name}|{nonce}|{itype}|{billing}".encode()).hexdigest() if nonce else None
+            r = cloud.call("ecs", "CreateInstance", InstanceType=itype, **extra, **common,
+                           **({"ClientToken": token} if token else {}))
         except NoStock as e:
             log.info("no stock for %s (%s)", itype, billing)
             last = e

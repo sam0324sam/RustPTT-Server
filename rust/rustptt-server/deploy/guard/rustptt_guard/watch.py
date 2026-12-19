@@ -2,6 +2,7 @@
 import logging
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 from . import config, deploy, provision, store
@@ -32,21 +33,30 @@ def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=
     if paused():
         return "skip-paused"
     try:
-        items = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg)).get("Instances", {}).get("Instance", [])
+        r = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg))
+        if "Instances" not in r:  # only an explicit empty list counts as "gone"
+            raise Transient("NoInstances", "DescribeInstances answered without an Instances list")
+        items = r["Instances"].get("Instance", [])
     except CloudError as e:  # whatever went wrong, a failed look is not proof that the instance is gone
         return api_error(e)
     try:
         if not items:
+            if not st.deployed_instance_id:  # `up` owns the first build; the watch only rebuilds
+                return "not-set-up"
             st.missing_streak += 1
             save()
             if st.missing_streak < 2:
                 notifier.send(f"missing-{name}", f"RustPTT {name} 的 VPS 不見了，再確認一次")
                 return "missing-1"
             return _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save)
-        inst = items[0]
-        st.missing_streak = 0
+        inst = provision.pick(items, st)
+        st.missing_streak, st.create_nonce = 0, ""
         provision.adopt(st, inst)
         save()
+        if len(items) > 1:
+            extra = ", ".join(i["InstanceId"] for i in items if i is not inst)
+            notifier.send(f"dup-{name}", f"RustPTT {name} 有多台帶標籤的實例，使用 {inst['InstanceId']}，"
+                          f"多出來的請手動處理: {extra}")
         status = inst.get("Status")
         if status not in ("Running", "Stopped"):  # Pending, Starting, Stopping...: let it settle
             return "wait"
@@ -55,12 +65,13 @@ def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=
         if not st.eip_id or not st.eip_ip:  # state lost: the tags find everything again
             provision.ensure_base(cloud, cfg, st, sleep=sleep)
             save()
-        if status == "Stopped":
-            provision.bind_and_start(cloud, st, sleep=sleep)
             if paused():
                 return "skip-paused"
-            if st.instance_id == st.deployed_instance_id:  # restarted, and the server on it is already installed
-                return "started"
+        provision.bind_and_start(cloud, st, sleep=sleep)  # idempotent: binds the EIP if needed, starts if stopped
+        if paused():
+            return "skip-paused"
+        if st.instance_id == st.deployed_instance_id:  # restarted, and the server on it is already installed
+            return "started"
         return _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save)
     except (AuthError, Throttled, Transient) as e:
         return api_error(e)
@@ -80,8 +91,12 @@ def _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save):
     provision.ensure_keypair(cloud, cfg, keys)
     if paused():
         return "skip-paused"
-    provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg))
+    # whatever happens to this call (timeout, crash), the next attempt must be re-earned by two fresh empty
+    # answers, and a repeated call carries the same ClientToken so the service returns the instance it made
     st.missing_streak = 0
+    st.create_nonce = st.create_nonce or uuid.uuid4().hex
+    save()
+    provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg), nonce=st.create_nonce)
     save()
     if st.billing == "payg":
         notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式無庫存，改開按量付費 {st.instance_type}")
@@ -108,6 +123,8 @@ def run(config_dir, data_dir, *, interval=60, clock=time.time, sleep=time.sleep,
         notifier=None, cloud_factory=Aliyun, step_fn=step):
     """Loop forever over every site in config_dir. One site failing never stops the others."""
     secrets = config.load_secrets(env if env is not None else {})
+    if not secrets.server_password:
+        raise config.ConfigError("RUSTPTT_SERVER_PASSWORD is not set")
     notifier = notifier or Notifier(secrets.telegram_token, secrets.telegram_chat_id, data_dir)
     while True:
         for conf in sorted(Path(config_dir).glob("*.conf")):

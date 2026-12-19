@@ -17,6 +17,7 @@ class SiteState:
     billing: str = ""
     deployed_instance_id: str = ""
     missing_streak: int = 0
+    create_nonce: str = ""  # identifies one rebuild attempt: the ClientToken of CreateInstance derives from it
     rebuild_started: float = 0.0  # when the guard began rebuilding a lost instance (for the elapsed time in the notice)
 
 

@@ -65,7 +65,7 @@ class WatchTest(unittest.TestCase):
         (self.data / "s1" / "state-seed.json").write_text("{}")
         self.cfg = SiteConfig(name="s1", region="cn-x", zone="cn-x-a", server_version="1.0.0",
                               spot_types=["t1"], payg_types=["p1"])
-        self.st = store.SiteState()
+        self.st = store.SiteState(deployed_instance_id="i-old")  # `up` has run once; the watch owns rebuilds
         self.secrets = Secrets("kid", "ksecret", "pw")
         self.sent = []
         self.now = 1000.0
@@ -156,6 +156,7 @@ class WatchTest(unittest.TestCase):
         provision.ensure_keypair(self.api, self.cfg, keys)
         provision.create_instance(self.api, self.cfg, base, provision.user_data(keys, self.cfg))
         self.assertEqual(len(self.instances()), 1)  # Stopped, EIP not bound; the guard's state is empty
+        self.st = store.SiteState()
         self.steps_until("deployed")
         s = self.api.state()
         iid = list(s["instance"])[0]
@@ -183,7 +184,7 @@ class WatchTest(unittest.TestCase):
         self.step(); self.step()
         self.runs = type("Bad", (Runs,), {"__call__": lambda s, argv, **kw: CompletedProcess(argv, 1, "", "boom")})()
         self.assertEqual(self.step(), "failed")
-        self.assertEqual(self.st.deployed_instance_id, "")
+        self.assertNotEqual(self.st.deployed_instance_id, self.st.instance_id)
         self.assertTrue(any("重建失敗" in t for t in self.sent))
         self.runs = Runs()
         self.assertEqual(self.step(), "deployed")
@@ -192,7 +193,93 @@ class WatchTest(unittest.TestCase):
         self.api = make_api(self.dir, {"no_stock": ["t1"]})
         self.step(); self.step()
         self.assertEqual(self.st.billing, "payg")
-        self.assertTrue(any("按量" in t for t in self.sent))
+        self.assertEqual(len([t for t in self.sent if "按量" in t]), 1)
+
+    def test_create_that_times_out_is_not_repeated(self):
+        class CreatesThenTimesOut(Hooked):
+            def call(s, product, action, **params):
+                r = s.inner.call(product, action, **params)
+                if action == "CreateInstance":
+                    raise cloud.Transient("TimeoutExpired", "the CLI gave up, the service did not")
+                return r
+
+        class BlindOnce:  # DescribeInstances answers "none" once, as if the new instance were not visible yet
+            def __init__(s, inner):
+                s.inner, s.blind = inner, 1
+
+            def call(s, product, action, **params):
+                if action == "DescribeInstances" and s.blind:
+                    s.blind -= 1
+                    return {"Instances": {"Instance": []}}
+                return s.inner.call(product, action, **params)
+
+        self.step(); self.assertEqual(self.step(CreatesThenTimesOut(self.api, "x", None)), "api-error")
+        self.assertEqual(len(self.instances()), 1)
+        self.assertEqual(self.st.missing_streak, 0)  # reset BEFORE the call
+        self.assertEqual(self.step(BlindOnce(self.api)), "missing-1")  # one empty answer is not enough
+        self.assertEqual(len(self.instances()), 1)
+        self.assertEqual(self.step(), "deployed")
+        self.assertEqual(len(self.instances()), 1)
+
+    def test_repeated_create_returns_the_same_instance(self):
+        class CreatesThenTimesOut(Hooked):
+            def call(s, product, action, **params):
+                r = s.inner.call(product, action, **params)
+                if action == "CreateInstance":
+                    raise cloud.Transient("TimeoutExpired", "x")
+                return r
+
+        class Blind:
+            def __init__(s, inner):
+                s.inner = inner
+
+            def call(s, product, action, **params):
+                if action == "DescribeInstances":
+                    return {"Instances": {"Instance": []}}
+                return s.inner.call(product, action, **params)
+
+        self.step(); self.step(CreatesThenTimesOut(self.api, "x", None))
+        self.step(Blind(self.api))
+        self.step(Blind(self.api))  # two empty answers: it does try again, with the same ClientToken
+        self.assertEqual(len(self.instances()), 1)
+
+    def test_never_set_up_site_is_left_alone(self):
+        self.st = store.SiteState()
+        for _ in range(3):
+            self.assertEqual(self.step(), "not-set-up")
+        self.assertEqual(self.api.state().get("instance", {}), {})
+        self.assertEqual(self.api.state().get("vpc", {}), {})
+
+    def test_two_tagged_instances_pick_one_and_keep_it(self):
+        tag = {"Tag.1.Key": "rustptt-site", "Tag.1.Value": "s1"}
+        for reverse in (False, True):
+            self.setUp()
+            a = self.api.call("ecs", "CreateInstance", InstanceType="t1", **tag)["InstanceId"]
+            b = self.api.call("ecs", "CreateInstance", InstanceType="t1", **tag)["InstanceId"]
+            self.step_start = self.set_status("Running")
+            self.st.instance_id = self.st.deployed_instance_id = a  # a is ours, b is the newer stray
+            seen = []
+
+            class Order:
+                def __init__(s, inner):
+                    s.inner = inner
+
+                def call(s, product, action, **params):
+                    seen.append(action)
+                    r = s.inner.call(product, action, **params)
+                    if action == "DescribeInstances" and reverse:
+                        r["Instances"]["Instance"].reverse()
+                    return r
+            for _ in range(3):
+                self.assertEqual(self.step(Order(self.api)), "ok")
+                self.assertEqual(self.st.instance_id, a)
+            self.assertNotIn("AssociateEipAddress", seen)
+            self.assertEqual(set(seen), {"DescribeInstances"})
+            self.assertEqual(len([t for t in self.sent if b in t]), 1)  # one notice, naming the extra
+            self.assertEqual(len(self.instances()), 2)  # nothing deleted
+            self.st.instance_id = ""  # unknown: the newest wins, in either order
+            self.step(Order(self.api))
+            self.assertEqual(self.st.instance_id, b)
 
 
 if __name__ == "__main__":
