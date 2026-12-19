@@ -62,11 +62,16 @@ systemctl status rustptt-server
 journalctl -u rustptt-server -f                  # live log, including denoise stats
 nano /etc/rustptt-server/rustptt-server.env && systemctl restart rustptt-server
 /root/<bundle>/install.sh --rollback             # back to the version the last upgrade replaced
+less /var/log/rustptt-install.log                # output of every install.sh run, newest last
 ```
+
+Keep `MUMBLE_CONFIG_ALLOWPING` on (unset, or `true`) in the env file: install.sh checks that the server is ready with the UDP ping, and refuses to run while the env file turns it off.
 
 ### Rollback
 
 An upgrade whose binary differs from the installed one first keeps the installed binary and unit as `/usr/local/bin/rustptt-server.prev` and `/etc/rustptt-server/rustptt-server.service.prev`. Re-running the same bundle leaves them alone, so they always hold the real previous version. If the new version is not active and answering a UDP ping within 20 s, install.sh puts the previous binary and unit back, restarts, prints the log tail and `error: upgrade failed; rolled back to the previous version`, and exits 1.
+
+The run does not depend on the ssh session that started it: if `deploy.sh` is interrupted (Ctrl+C, the PC going to sleep, a dropped connection), install.sh still finishes on the VPS, automatic rollback included. Every run, by `deploy.sh` or by hand, is appended to `/var/log/rustptt-install.log` with a timestamped header; after a lost session, look there for the result.
 
 To roll back by hand (for example from a phone ssh app), run `install.sh --rollback` from any bundle directory on the VPS; the script only swaps files, so the bundle's own binary is not used. It swaps the installed and `.prev` binary and unit, restarts and waits up to 20 s (exit 0 when ready, 1 when not). Running it again swaps back. It touches nothing else: the env file, firewall, state, data disk and OTA setup stay as they are.
 
@@ -263,4 +268,6 @@ checks that the server offers it (also when the new APK has the same length), an
 can run nothing else. The watchdog part leaves the server idle for 40 s (it must not be
 restarted), then freezes it with SIGSTOP (systemd must restart it within 60 s). The rollback
 part upgrades to a changed copy of the bundle, rolls back with `--rollback`, then installs a copy
-whose binary never starts and checks that install.sh rolls it back by itself. With `--keep` the container stays up, and clients can connect to this PC on port 64748.
+whose binary never starts and checks that install.sh rolls it back by itself, also when the ssh
+client is killed during the readiness wait. Last, it checks that install.sh refuses to run, changing
+nothing, while the env file sets `MUMBLE_CONFIG_ALLOWPING=false`. With `--keep` the container stays up, and clients can connect to this PC on port 64748.

@@ -12,6 +12,9 @@
 # --ota-key FILE    (install.sh option) FILE is a public key file on this PC; it is copied over.
 # Other options go to install.sh, e.g. --server-password change-me, --no-firewall.
 # SSH_OPTS adds ssh/scp options for the VPS, e.g. SSH_OPTS="-o Port=2222 -i key".
+# If this session is lost during the install, install.sh still finishes on the VPS (automatic
+# rollback included); its output is in /var/log/rustptt-install.log there.
+
 set -euo pipefail
 
 deploy_dir=$(cd "$(dirname "$0")" && pwd)

@@ -32,6 +32,11 @@
 # When the new binary differs from the installed one, the installed binary and unit are kept as
 # /usr/local/bin/rustptt-server.prev and /etc/rustptt-server/rustptt-server.service.prev; if the
 # new version is not ready within 20 s, they are put back automatically and the run exits 1.
+# The readiness check uses the UDP ping, so MUMBLE_CONFIG_ALLOWPING must stay on (install.sh
+# refuses to run otherwise).
+#
+# Each run (--rollback too) is appended to /var/log/rustptt-install.log, and it goes on to the
+# end, automatic rollback included, even when the ssh session that started it is lost.
 set -euo pipefail
 
 BIN_DST=/usr/local/bin/rustptt-server
@@ -54,6 +59,7 @@ UNIT_FILE=$UNIT_DIR/rustptt-server.service
 BIN_PREV=$BIN_DST.prev
 UNIT_PREV=$ETC/rustptt-server.service.prev
 READY_WAIT=20
+INSTALL_LOG=/var/log/rustptt-install.log
 
 here=$(cd "$(dirname "$0")" && pwd)
 state_src=""
@@ -84,7 +90,7 @@ while [ $# -gt 0 ]; do
     --data-disk) data_disk=${2:?}; shift 2 ;;
     --format-new-disk) format_new_disk=1; shift ;;
     --ota-key) ota_key=${2:?}; shift 2 ;;
-    -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
@@ -103,12 +109,19 @@ cleanup_disk_tmp_mnt() {
 # Set once this script has stopped the server: if it then fails, voice comes back up anyway
 # (without the data disk, the server keeps locations in memory).
 svc_stopped=0
+# The tee that copies the output to the install log (set further down).
+tee_pid=""
 on_exit() {
   local rc=$?
   cleanup_disk_tmp_mnt
   if [ "$rc" -ne 0 ] && [ "$svc_stopped" -eq 1 ]; then
     echo "install failed; starting rustptt-server again" >&2
     systemctl start rustptt-server || true
+  fi
+  # Let tee write the last lines before the shell prompt (or deploy.sh) comes back.
+  if [ -n "$tee_pid" ]; then
+    exec >&- 2>&-
+    wait "$tee_pid" 2>/dev/null || true
   fi
 }
 trap on_exit EXIT
@@ -242,6 +255,46 @@ check_disk_has_marker() {
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 command -v systemctl >/dev/null || die "systemd is required"
+
+# --- From here on the run must reach its end, automatic rollback included, even when the ssh
+# session that started it is lost (Ctrl+C, the PC sleeping, a dropped link). So hangups and
+# interrupts are ignored, and the output goes through tee to the terminal and the install log:
+# tee -p keeps writing the log after the terminal side is gone, and with SIGPIPE ignored a closed
+# terminal can never kill this script (or its children) on a write. The ignored signals are
+# inherited by everything started below; kill -TERM still stops a run.
+trap '' HUP INT PIPE
+(umask 077 && touch "$INSTALL_LOG")
+mode="install or upgrade"
+[ "$rollback" -eq 0 ] || mode="--rollback"
+# Options are not logged: --server-password would end up in the log.
+printf '\n=== %s install.sh %s from %s ===\n' "$(date '+%F %T %z')" "$mode" "$here" >>"$INSTALL_LOG"
+exec > >(tee -p -a "$INSTALL_LOG") 2>&1
+tee_pid=$!
+
+# The readiness wait (and so the automatic rollback) needs the UDP ping. The env file is read the
+# way the server reads it: other spellings such as MUMBLE_CONFIG_ALLOW_PING count too, the last
+# one wins, and only 1, true or yes (any case) keep the ping on.
+check_ping_on() {
+  local line key val="" seen=0
+  [ -f "$ENV_FILE" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*MUMBLE_CONFIG_([A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]//_/}
+    [ "${key^^}" = ALLOWPING ] || continue
+    val=${BASH_REMATCH[2]}
+    seen=1
+  done <"$ENV_FILE"
+  [ "$seen" -eq 1 ] || return 0
+  # systemd drops the whitespace and quotes around a value.
+  val=${val#"${val%%[![:space:]]*}"}
+  val=${val%"${val##*[![:space:]]}"}
+  if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}; fi
+  case "${val,,}" in
+    1|true|yes) ;;
+    *) die "$ENV_FILE sets MUMBLE_CONFIG_ALLOWPING=$val, which turns the UDP ping off. install.sh checks that the server is ready, and decides whether to roll back, with that ping: remove the line (or set it to true), then run install.sh again. Nothing was changed." ;;
+  esac
+}
+check_ping_on
 
 # --- Manual rollback: swap the installed and the .prev binary and unit, restart, wait. Nothing
 # else is touched (env file, firewall, state, data disk, OTA).

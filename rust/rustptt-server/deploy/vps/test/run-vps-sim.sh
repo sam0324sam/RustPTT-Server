@@ -8,7 +8,9 @@
 # over ssh the way CI does and checks the server offers it. The watchdog scenario leaves the
 # server idle past WatchdogSec (no restart), then freezes it with SIGSTOP (restarted). The
 # rollback scenario upgrades to a changed copy of the bundle and rolls it back by hand, then
-# installs a copy that never becomes ready and checks install.sh rolls it back by itself.
+# installs a copy that never becomes ready and checks install.sh rolls it back by itself, also
+# when the ssh client is killed during the readiness wait. Last, install.sh must refuse to run,
+# changing nothing, while the env file turns the UDP ping off (MUMBLE_CONFIG_ALLOWPING=false).
 #
 #   run-vps-sim.sh [--keep] [deploy.sh options...]
 #     --keep  leave the container running afterwards (RustPTT on this PC's port 64748)
@@ -281,9 +283,37 @@ check "manual rollback restores previous" "cmp /usr/local/bin/rustptt-server \$B
 check "rollback restores the previous unit file" "cmp /etc/systemd/system/rustptt-server.service \$B/rustptt-server.service && grep -q '# b2' /etc/rustptt-server/rustptt-server.service.prev"
 EOF
 rc=0
-remote "/root/rb-bad/install.sh --server-password ci-test </dev/null" || rc=$?
-run_checks B="$B" rc="$rc" <<'EOF'
-check "failed upgrade exits non-zero and rolls back" "[ \$rc -ne 0 ] && cmp /usr/local/bin/rustptt-server \$B/rustptt-server && systemctl is-active --quiet rustptt-server && udp_ping"
+remote "/root/rb-bad/install.sh --server-password ci-test </dev/null" >"$key_dir/bad.out" 2>&1 || rc=$?
+cat "$key_dir/bad.out"
+live=0; grep -q 'rolled back to the previous version' "$key_dir/bad.out" && live=1
+run_checks B="$B" rc="$rc" live="$live" <<'EOF'
+check "failed upgrade exits non-zero and rolls back" "[ \$rc -ne 0 ] && [ \$live -eq 1 ] && cmp /usr/local/bin/rustptt-server \$B/rustptt-server && systemctl is-active --quiet rustptt-server && udp_ping"
+EOF
+# The same never-ready upgrade, but the operator's ssh session dies (Ctrl+C, the PC sleeping, a
+# dropped link) while install.sh waits for it: the rollback must still happen, and the install
+# log on the VPS must tell what happened.
+ilog=/var/log/rustptt-install.log
+log_off=$(remote "stat -c %s $ilog 2>/dev/null || echo 0") || log_off=0
+ssh "${ssh_opts[@]}" "$host" "/root/rb-bad/install.sh --server-password ci-test </dev/null" >"$key_dir/lost.out" 2>&1 &
+lost_pid=$!
+for _ in $(seq 1 90); do grep -q 'waiting up to' "$key_dir/lost.out" && break; sleep 1; done
+sleep 3
+in_wait=0
+grep -q 'waiting up to' "$key_dir/lost.out" && ! grep -q 'rolling back' "$key_dir/lost.out" && in_wait=1
+kill "$lost_pid" 2>/dev/null || true
+wait "$lost_pid" 2>/dev/null || true
+echo "info ssh client killed during the readiness wait: $in_wait"
+run_checks B="$B" in_wait="$in_wait" ilog="$ilog" log_off="$log_off" <<'EOF'
+new_log() { tail -c +"$((log_off + 1))" "$ilog"; }
+done_rb() {
+  for _ in $(seq 1 90); do
+    new_log | grep -q "rolled back" && ! pgrep -f "rb-bad/install.sh" && return 0
+    sleep 1
+  done
+  return 1
+}
+check "rollback survives a lost ssh session" "[ \$in_wait -eq 1 ] && done_rb && cmp /usr/local/bin/rustptt-server \$B/rustptt-server && systemctl is-active --quiet rustptt-server && udp_ping"
+check "install log: one header per run, 0600" "[ \$(new_log | grep -c '^=== .* install.sh ') -eq 1 ] && [ \$(stat -c %a:%U \$ilog) = 600:root ]"
 EOF
 # The same bundle twice: nothing differs, so .prev (file identity and content) stays as it is.
 prev_id='stat -c %i:%Y /usr/local/bin/rustptt-server.prev && sha256sum </usr/local/bin/rustptt-server.prev'
@@ -295,6 +325,23 @@ run_checks p1="$p1" p2="$p2" <<'EOF'
 check "same bundle does not overwrite .prev" "[ \"\$p1\" = \"\$p2\" ] && systemctl is-active --quiet rustptt-server"
 EOF
 remote "rm -rf /root/rb-b2 /root/rb-bad" || true
+
+echo "### ping turned off in the env file"
+# The readiness wait needs the UDP ping, so install.sh must refuse before it replaces or
+# restarts anything (file identities and the server process stay the same).
+env_file=/etc/rustptt-server/rustptt-server.env
+ids='stat -c %i /usr/local/bin/rustptt-server /etc/systemd/system/rustptt-server.service; systemctl show -p MainPID --value rustptt-server'
+q1=$(remote "$ids") || q1=missing-before
+remote "echo MUMBLE_CONFIG_ALLOWPING=false >>$env_file" || true
+rc=0; ping_out=$(remote "$B/install.sh --server-password ci-test </dev/null" 2>&1) || rc=$?
+echo "$ping_out"
+q2=$(remote "$ids") || q2=missing-after
+remote "sed -i '/^MUMBLE_CONFIG_ALLOWPING=/d' $env_file" || true
+# Only when the refusal did not happen: the server now runs without pings; restart it.
+[ "$q1" = "$q2" ] || remote "systemctl restart rustptt-server" || true
+run_checks rc="$rc" ping_out="$ping_out" q1="$q1" q2="$q2" <<'EOF'
+check "ALLOWPING=false refused before any change" "[ \$rc -ne 0 ] && echo \"\$ping_out\" | grep -q '^error: .*MUMBLE_CONFIG_ALLOWPING' && [ \"\$q1\" = \"\$q2\" ] && udp_ping"
+EOF
 
 echo "### firewall: ssh flood"
 # An ssh session opened before the flood must survive it; voice must not notice. Everything
