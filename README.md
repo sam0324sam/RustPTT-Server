@@ -176,7 +176,7 @@ cd rustptt-server-<ver>-linux-x86_64        # 解開後含 rustptt-server 的資
 
 再執行一次 `install.sh` 就是升級：執行檔與 unit 檔會更新並重新啟動，設定檔、狀態、硬碟與 OTA 設定都保留。
 
-安裝時，若 root（或 `sudo` 使用者）的 `authorized_keys` 已有金鑰，`install.sh` 會寫入 `/etc/ssh/sshd_config.d/10-rustptt.conf` 關閉 ssh 密碼登入。**安裝前請先確認手機（或你平常用的裝置）的金鑰已在 root 的 `authorized_keys` 內**；安裝輸出會列出仍可登入的金鑰指紋。沒有任何金鑰時不會動 sshd，只印出警告。已開著的 ssh 連線不受影響。要保留密碼登入請加 `--no-ssh-hardening`。
+安裝時，只有當 `install.sh` 是在 sshd 日誌確認「以公鑰登入 root」的 ssh 連線中執行（`deploy.sh` 就是如此，這次登入證明金鑰可用），才會寫入 `/etc/ssh/sshd_config.d/10-rustptt.conf` 關閉 ssh 密碼登入。**安裝前請先確認手機（或你平常用的裝置）的金鑰已在 root 的 `authorized_keys` 內**；安裝輸出會列出本次登入用的金鑰及 `authorized_keys` 內的金鑰指紋。從雲端網頁主控台、`docker exec`、`sudo` 或密碼登入執行時不會動 sshd（既有設定原樣保留），只印出目前的 sshd 設定與啟用方法。已開著的 ssh 連線不受影響。要保留密碼登入請加 `--no-ssh-hardening`。
 
 ```bash
 systemctl status rustptt-server
