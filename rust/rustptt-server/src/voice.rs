@@ -156,4 +156,11 @@ mod tests {
         assert_eq!(u32::from_be_bytes(r[12..16].try_into().unwrap()), 3);
         assert!(info_ping_reply(&[1; 12], 0, 0, 0, 0).is_none());
     }
+
+    #[test]
+    fn parse_opus_rejects_a_megabyte_of_negation_prefixes() {
+        let mut p = vec![0x80u8]; // type Opus, target 0
+        p.extend(std::iter::repeat_n(0xF8, 1 << 20));
+        assert!(parse_opus(&p).is_none());
+    }
 }

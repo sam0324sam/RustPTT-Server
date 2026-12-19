@@ -2,7 +2,19 @@
 //! This is not the protobuf varint: the prefix bits of the first byte give the length.
 
 /// Decodes a varint from the start of `buf`; returns (value, bytes consumed).
+/// A negation prefix (0xF8) may appear at most once; nested prefixes are rejected so hostile
+/// input cannot drive recursion.
 pub fn decode(buf: &[u8]) -> Option<(u64, usize)> {
+    if *buf.first()? & 0xFC == 0xF8 {
+        let (v, n) = decode_plain(&buf[1..])?;
+        Some((!v, n + 1))
+    } else {
+        decode_plain(buf)
+    }
+}
+
+/// Decodes one varint; a negation prefix is not accepted here.
+fn decode_plain(buf: &[u8]) -> Option<(u64, usize)> {
     let b0 = u64::from(*buf.first()?);
     let take = |n: usize| -> Option<u64> {
         let bytes = buf.get(1..1 + n)?;
@@ -16,10 +28,7 @@ pub fn decode(buf: &[u8]) -> Option<(u64, usize)> {
         match b0 & 0xFC {
             0xF0 => Some((take(4)?, 5)),
             0xF4 => Some((take(8)?, 9)),
-            0xF8 => {
-                let (v, n) = decode(&buf[1..])?;
-                Some((!v, n + 1))
-            }
+            0xF8 => None,
             _ => Some((!(b0 & 0x03), 1)),
         }
     } else if b0 & 0xE0 == 0xE0 {
@@ -73,5 +82,23 @@ mod tests {
         assert_eq!(b, [0xA0, 0x32]);
         assert_eq!(decode(&[0xFC]), Some((!0u64, 1))); // -1
         assert_eq!(decode(&[0x80]), None); // truncated
+    }
+
+    #[test]
+    fn long_negation_prefix_run_is_rejected() {
+        assert_eq!(decode(&vec![0xF8u8; 1 << 20]), None);
+    }
+
+    #[test]
+    fn single_negation_prefix_decodes() {
+        let mut b = vec![0xF8];
+        encode(5, &mut b);
+        assert_eq!(decode(&b), Some((!5u64, 2)));
+        assert_eq!(decode(&[0xF8, 0xFC]), Some((0, 2)));
+    }
+
+    #[test]
+    fn double_negation_prefix_is_rejected() {
+        assert_eq!(decode(&[0xF8, 0xF8, 0x05]), None);
     }
 }
