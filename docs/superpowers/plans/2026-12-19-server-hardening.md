@@ -315,7 +315,7 @@ git commit -m "feat(rs-server): failed-auth throttle, per-IP pre-auth limiter an
     - `pub(crate) preauth: Arc<PreAuthLimiter>`
     - `auth_throttle: Mutex<AuthThrottle>` (never held together with `world`)
     - `su_verify: Arc<Semaphore>` with `SU_VERIFY_PERMITS = 1`
-  - `const BANNED_REASON: &str = "登入失敗次數過多，請 10 分鐘後再試";`, sent as `RejectType::None`.
+  - `banned_reason(cfg)` → 「登入失敗次數過多，請 N 分鐘後再試」 with N = `auth_ban` rounded up to whole minutes (default 5), sent as `RejectType::None`.
 
 - [ ] **Step 1: Write the failing tests** (tests/e2e.rs; servers use `test_config` plus the overrides shown)
 
