@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
-use crate::guard::{ip_key, AuthThrottle, PreAuthGuard, PreAuthLimiter, AUTH_THROTTLE_MAX_IPS};
+use crate::guard::{ip_key, AuthThrottle, LogGate, PreAuthGuard, PreAuthLimiter, AUTH_THROTTLE_MAX_IPS};
 use crate::loc_io::{LocDir, LocWriter};
 use crate::location::LocationStore;
 use crate::logs::{self, RateLimiter};
@@ -38,7 +38,9 @@ pub fn banned_reason(ban: Duration) -> String {
 /// Concurrent SuperUser password checks (PBKDF2 on the blocking pool).
 pub(crate) const SU_VERIFY_PERMITS: usize = 1;
 /// Rate-limited warnings log at most one line per this interval, with a suppressed count.
-pub(crate) const LOG_GATE_EVERY: Duration = Duration::from_secs(60);
+pub const LOG_GATE_EVERY: Duration = Duration::from_secs(60);
+/// How often the server logs its `status:` lines (a multiple of the one-second sweep tick).
+pub const STATUS_INTERVAL: Duration = Duration::from_secs(300);
 /// At most one location `UPDATE` per member per this interval; more are merged and sent later.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 /// Each `SNAPSHOT` batch encodes to at most this many bytes.
@@ -86,6 +88,8 @@ pub struct OutQueue {
     /// compare-and-swap checks both budgets.
     voice: AtomicU64,
     voice_dropped: AtomicU64,
+    /// `voice_dropped` as of the last `voice_dropped_delta` call.
+    voice_dropped_reported: AtomicU64,
 }
 
 impl OutQueue {
@@ -94,10 +98,17 @@ impl OutQueue {
         self.ctrl.load(Ordering::Acquire)
     }
 
-    /// Voice frames dropped so far: over budget or undeliverable when queued, or too old when
-    /// the writer reached them.
+    /// Voice frames dropped so far because the queue was full, the voice budget was used up, or
+    /// the frame was too old when the writer reached it. Frames sent to an already-closed
+    /// connection are not counted: nothing was lost that the connection could still have played.
     pub fn voice_dropped(&self) -> u64 {
         self.voice_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Voice frames dropped since the previous call (the status line's per-user numbers).
+    pub fn voice_dropped_delta(&self) -> u64 {
+        let now = self.voice_dropped.load(Ordering::Relaxed);
+        now.saturating_sub(self.voice_dropped_reported.swap(now, Ordering::Relaxed))
     }
 
     /// The writer calls this for every item it receives, before writing it.
@@ -184,6 +195,12 @@ pub struct Client {
     queue: Arc<OutQueue>,
     /// The task sending the latest map snapshot, if any (one per connection).
     snapshot_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Times the voice path flipped between UDP and the TCP tunnel.
+    path_switches: AtomicU64,
+    /// Crypt resyncs, whether the server asked or the client sent its nonce.
+    resyncs: AtomicU64,
+    path_gate: Mutex<LogGate>,
+    resync_gate: Mutex<LogGate>,
 }
 
 impl Client {
@@ -205,7 +222,44 @@ impl Client {
             preauth: Mutex::new(None),
             queue: Arc::new(OutQueue::default()),
             snapshot_task: Mutex::new(None),
+            path_switches: AtomicU64::new(0),
+            resyncs: AtomicU64::new(0),
+            path_gate: Mutex::new(LogGate::default()),
+            resync_gate: Mutex::new(LogGate::default()),
         }
+    }
+
+    /// Chooses the voice path (UDP when `on`, else the TCP tunnel). True if that changed it; a
+    /// change is counted and logged (at most one line per `LOG_GATE_EVERY`).
+    pub fn set_udp_active(&self, on: bool) -> bool {
+        if self.udp_active.swap(on, Ordering::Relaxed) == on {
+            return false;
+        }
+        self.path_switches.fetch_add(1, Ordering::Relaxed);
+        let allowed = self.path_gate.lock().unwrap_or_else(PoisonError::into_inner).allow(Instant::now(), LOG_GATE_EVERY);
+        if let Some(suppressed) = allowed {
+            let path = if on { "udp" } else { "tcp" };
+            info!(session = self.session, peer = %self.peer, path, suppressed, "voice path switched");
+        }
+        true
+    }
+
+    /// Counts a crypt resync (`by_server`: the server asked the client to resync).
+    pub fn note_resync(&self, by_server: bool) {
+        self.resyncs.fetch_add(1, Ordering::Relaxed);
+        let allowed = self.resync_gate.lock().unwrap_or_else(PoisonError::into_inner).allow(Instant::now(), LOG_GATE_EVERY);
+        if let Some(suppressed) = allowed {
+            let by = if by_server { "server" } else { "client" };
+            info!(session = self.session, by, suppressed, "crypt resync");
+        }
+    }
+
+    pub fn path_switches(&self) -> u64 {
+        self.path_switches.load(Ordering::Relaxed)
+    }
+
+    pub fn resyncs(&self) -> u64 {
+        self.resyncs.load(Ordering::Relaxed)
     }
 
     /// The byte accounting this client's writer must update (`OutQueue::dequeued`).
@@ -296,10 +350,16 @@ impl Client {
         let len = frame.len();
         // Reserved before the send: the writer may take the frame (and release it) at once.
         if self.queue.reserve_voice(len) {
-            if self.tx.try_send(Out::Voice(frame, Instant::now())).is_ok() {
-                return true;
+            match self.tx.try_send(Out::Voice(frame, Instant::now())) {
+                Ok(()) => return true,
+                Err(e) => {
+                    self.queue.release_voice(len);
+                    // A closed connection is going away, not dropping voice.
+                    if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                        return false;
+                    }
+                }
             }
-            self.queue.release_voice(len);
         }
         self.queue.count_voice_drop();
         false
@@ -499,6 +559,30 @@ pub(crate) fn deliver_voice(udp: &UdpSocket, to: &Client, packet: &[u8]) {
     to.send_voice(tunnel_frame(packet));
 }
 
+/// Server-side denoise activity since the previous `take_counts` (all zero when denoise is off).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DenoiseCounts {
+    /// Packets denoised and forwarded.
+    pub processed: u64,
+    /// Of `processed`, those the CPU-debt bypass handled without the model.
+    pub bypassed: u64,
+    /// Packets relayed unchanged because they could not be decoded or encoded.
+    pub passthrough: u64,
+    /// Packets dropped because a shard queue was overloaded.
+    pub overload_dropped: u64,
+}
+
+/// Counters of disconnected clients and what the last `status:` line already reported, so the
+/// line's numbers are deltas that survive clients leaving.
+#[derive(Default)]
+struct StatusTotals {
+    retired_voice_dropped: u64,
+    retired_resyncs: u64,
+    retired_path_switches: u64,
+    reported_resyncs: u64,
+    reported_path_switches: u64,
+}
+
 pub struct Server {
     pub cfg: Config,
     pub epoch: Instant,
@@ -535,6 +619,8 @@ pub struct Server {
     auth_throttle: Mutex<AuthThrottle>,
     /// Bounds concurrent SuperUser PBKDF2 checks (run on the blocking pool).
     su_verify: Arc<Semaphore>,
+    /// Totals behind the `status:` deltas. Taken while holding world (never the other way round).
+    status: Mutex<StatusTotals>,
     /// Set once at startup when server-side denoising is built in, enabled and its model loaded.
     #[cfg(feature = "denoise")]
     pub(crate) denoise: Option<crate::denoise::DenoisePool>,
@@ -583,6 +669,7 @@ impl Server {
             preauth,
             auth_throttle: Mutex::new(auth_throttle),
             su_verify: Arc::new(Semaphore::new(SU_VERIFY_PERMITS)),
+            status: Mutex::new(StatusTotals::default()),
             #[cfg(feature = "denoise")]
             denoise: None,
         })
@@ -679,7 +766,22 @@ impl Server {
         self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, client));
         let offline_name = match conn.phase {
             Phase::Authed(u) => {
-                info!(session = client.session, name = %u.name, "disconnected: {reason}");
+                let (voice_dropped, resyncs, path_switches) =
+                    (client.queue.voice_dropped(), client.resyncs(), client.path_switches());
+                {
+                    let mut st = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.retired_voice_dropped += client.queue.voice_dropped_delta();
+                    st.retired_resyncs += resyncs;
+                    st.retired_path_switches += path_switches;
+                }
+                info!(
+                    session = client.session,
+                    name = %u.name,
+                    voice_dropped,
+                    resyncs,
+                    path_switches,
+                    "disconnected: {reason}"
+                );
                 self.forget_speaker(client.session);
                 w.broadcast(&frame(
                     MsgType::UserRemove,
@@ -701,6 +803,65 @@ impl Server {
         if let Some(member) = offline {
             self.publish(member);
         }
+    }
+
+    /// The periodic `status:` log lines; empty when nobody is authenticated. Every counter is a
+    /// delta since the previous call. World is held only to copy numbers out.
+    pub fn status_lines(&self) -> Vec<String> {
+        struct Row {
+            name: String,
+            session: u32,
+            udp: bool,
+            dropped: u64,
+        }
+        let (rows, resyncs, path_switches, retired_drops) = {
+            let w = self.world.lock().unwrap();
+            let rows: Vec<Row> = w
+                .authed()
+                .map(|(c, u)| Row {
+                    name: u.name.clone(),
+                    session: c.session,
+                    udp: c.udp_active.load(Ordering::Relaxed),
+                    dropped: c.queue.voice_dropped_delta(),
+                })
+                .collect();
+            let mut st = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            let live_resyncs: u64 = w.authed().map(|(c, _)| c.resyncs()).sum();
+            let live_switches: u64 = w.authed().map(|(c, _)| c.path_switches()).sum();
+            let (total_resyncs, total_switches) =
+                (live_resyncs + st.retired_resyncs, live_switches + st.retired_path_switches);
+            let resyncs = total_resyncs.saturating_sub(std::mem::replace(&mut st.reported_resyncs, total_resyncs));
+            let path_switches =
+                total_switches.saturating_sub(std::mem::replace(&mut st.reported_path_switches, total_switches));
+            (rows, resyncs, path_switches, std::mem::take(&mut st.retired_voice_dropped))
+        };
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let udp = rows.iter().filter(|r| r.udp).count();
+        let dropped: u64 = rows.iter().map(|r| r.dropped).sum::<u64>() + retired_drops;
+        #[cfg(feature = "denoise")]
+        let d = self.denoise.as_ref().map(|p| p.take_counts()).unwrap_or_default();
+        #[cfg(not(feature = "denoise"))]
+        let d = DenoiseCounts::default();
+        let mut lines = vec![format!(
+            "status: users={} udp={} tcp={} voice_dropped={} resyncs={} path_switches={} denoise_processed={} denoise_bypassed={} denoise_overload_dropped={}",
+            rows.len(),
+            udp,
+            rows.len() - udp,
+            dropped,
+            resyncs,
+            path_switches,
+            d.processed,
+            d.bypassed,
+            d.overload_dropped
+        )];
+        lines.extend(
+            rows.iter()
+                .filter(|r| r.dropped > 0)
+                .map(|r| format!("voice drops: name={} session={} dropped={}", r.name, r.session, r.dropped)),
+        );
+        lines
     }
 
     pub fn version_frame() -> Bytes {
@@ -966,7 +1127,7 @@ impl Server {
                 ));
             }
             MsgType::UdpTunnel => {
-                client.udp_active.store(false, Ordering::Relaxed);
+                client.set_udp_active(false);
                 self.route_voice(client, body);
             }
             MsgType::CryptSetup => {
@@ -975,7 +1136,7 @@ impl Server {
                 match m.client_nonce {
                     Some(nonce) => {
                         if cs.set_decrypt_iv(&nonce) {
-                            debug!(session = client.session, "client resync");
+                            client.note_resync(false);
                         }
                     }
                     None => client.send(frame(
@@ -1407,6 +1568,7 @@ impl Server {
                 match res {
                     Ok(p) => (c, p),
                     Err(DecryptError::NeedResync) => {
+                        c.note_resync(true);
                         c.send(frame(MsgType::CryptSetup, &mp::CryptSetup::default()));
                         return;
                     }
@@ -1419,7 +1581,7 @@ impl Server {
             },
         };
 
-        client.udp_active.store(true, Ordering::Relaxed);
+        client.set_udp_active(true);
         match voice::packet_type(&plain) {
             Some(voice::TYPE_PING) => {
                 let enc = client.crypt.lock().unwrap().encrypt(&plain);
@@ -1445,7 +1607,7 @@ impl Server {
                 map.retain(|_, x| !Arc::ptr_eq(x, &c));
                 map.insert(from, c.clone());
                 *c.udp_addr.lock().unwrap() = Some(from);
-                debug!(session = c.session, %from, "UDP address learned");
+                info!(session = c.session, %from, "UDP address learned");
                 return Some((c, plain));
             }
         }
@@ -1889,14 +2051,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_to_a_closed_connection_is_dropped_and_released() {
+    async fn voice_to_a_closed_connection_is_released_but_not_counted_as_dropped() {
         let (c, rx) = client(1024);
         drop(rx);
         for _ in 0..VOICE_QUEUE_MAX_FRAMES + 5 {
             assert!(!c.send_voice(Bytes::from_static(&[0u8; 100])));
         }
-        assert_eq!(c.queue().voice_dropped(), VOICE_QUEUE_MAX_FRAMES as u64 + 5);
+        assert_eq!(c.queue().voice_dropped(), 0);
         assert!(!c.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn voice_dropped_delta_is_the_drops_since_the_previous_call() {
+        let (c, _rx) = client(1024);
+        for _ in 0..VOICE_QUEUE_MAX_FRAMES + 3 {
+            c.send_voice(Bytes::from_static(&[0u8; 100]));
+        }
+        assert_eq!(c.queue().voice_dropped_delta(), 3);
+        assert_eq!(c.queue().voice_dropped_delta(), 0);
+        c.send_voice(Bytes::from_static(&[0u8; 100]));
+        assert_eq!((c.queue().voice_dropped_delta(), c.queue().voice_dropped()), (1, 4));
+    }
+
+    #[tokio::test]
+    async fn set_udp_active_reports_only_transitions() {
+        let (c, _rx) = client(1024);
+        assert!(c.set_udp_active(true));
+        assert!(!c.set_udp_active(true));
+        assert!(c.set_udp_active(false));
+        assert!(!c.set_udp_active(false));
+        assert_eq!(c.path_switches(), 2);
+    }
+
+    #[tokio::test]
+    async fn note_resync_counts_every_resync() {
+        let (c, _rx) = client(1024);
+        c.note_resync(true);
+        c.note_resync(false);
+        assert_eq!(c.resyncs(), 2);
     }
 
     #[tokio::test]

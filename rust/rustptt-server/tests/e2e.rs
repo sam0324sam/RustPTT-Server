@@ -533,3 +533,40 @@ async fn superuser_login_works_while_others_are_connected() {
     }
     srv.shutdown.cancel();
 }
+
+#[tokio::test]
+async fn status_lines_report_users_paths_and_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let mut b = logged_in(srv.addr, "Bob").await;
+    a.expect(MsgType::UserState).await; // Bob joined
+
+    a.tunnel(&voice::build_opus(0, 1, &[7; 40], false)).await;
+    b.expect(MsgType::UdpTunnel).await;
+    let lines = srv.server.status_lines();
+    assert!(
+        lines[0].starts_with("status: users=2 udp=0 tcp=2 voice_dropped=0"),
+        "unexpected status line: {}",
+        lines[0]
+    );
+    assert_eq!(lines.len(), 1, "no user dropped voice: {lines:?}");
+
+    let nonce = b.crypt.as_ref().unwrap().encrypt_iv.to_vec();
+    b.send(MsgType::CryptSetup, &mp::CryptSetup { client_nonce: Some(nonce), ..Default::default() }).await;
+    b.send(MsgType::Ping, &mp::Ping { timestamp: Some(1), ..Default::default() }).await;
+    b.expect(MsgType::Ping).await; // the server handled the CryptSetup before this reply
+    let lines = srv.server.status_lines();
+    assert!(lines[0].contains("resyncs=1"), "unexpected status line: {}", lines[0]);
+    // Deltas: nothing new since the previous call.
+    assert!(srv.server.status_lines()[0].contains("resyncs=0"));
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn status_lines_empty_when_nobody_is_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    assert!(srv.server.status_lines().is_empty());
+    srv.shutdown.cancel();
+}

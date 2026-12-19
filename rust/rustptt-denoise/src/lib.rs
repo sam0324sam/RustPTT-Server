@@ -574,6 +574,11 @@ impl Speaker {
     pub fn reset_utterance(&mut self) {
         self.0.reset_utterance();
     }
+
+    /// True while the current utterance runs without the model because CPU debt ran over budget.
+    pub fn bypassing(&self) -> bool {
+        self.0.bypass
+    }
 }
 
 // ---- C API (C++ Murmur fork) ----------------------------------------------------------------

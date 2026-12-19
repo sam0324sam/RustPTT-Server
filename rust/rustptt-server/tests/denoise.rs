@@ -150,3 +150,30 @@ async fn duplicates_dropped_and_empty_final_packet_relayed() {
     assert_eq!((seq, opus.is_empty(), terminator), (0, false, true));
     srv.shutdown.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_line_counts_denoised_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = denoise_server(dir.path()).await;
+    let mut alice = client(srv.addr, "Alice").await;
+    let mut bob = client(srv.addr, "Bob").await;
+    alice.expect(MsgType::UserState).await;
+
+    let sent = noise_frames(20);
+    let last = sent.len() - 1;
+    for (i, opus) in sent.iter().enumerate() {
+        alice.tunnel(&voice::build_opus(0, 2 * i as u64, opus, i == last)).await;
+    }
+    for _ in &sent {
+        bob.expect(MsgType::UdpTunnel).await;
+    }
+    let lines = srv.server.status_lines();
+    let n: u64 = lines[0]
+        .split("denoise_processed=")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no denoise_processed in: {}", lines[0]));
+    assert!(n >= 1, "denoise_processed={n} in: {}", lines[0]);
+    srv.shutdown.cancel();
+}

@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::guard::{ip_key, LogGate, PreAuthGuard};
 use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
-use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE, VOICE_MAX_AGE};
+use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, STATUS_INTERVAL, OUT_QUEUE, VOICE_MAX_AGE};
 use crate::state::Store;
 use crate::tls;
 use std::net::SocketAddr;
@@ -161,6 +161,11 @@ async fn sweep_loop(server: Arc<Server>, shutdown: CancellationToken) {
                 server.location_tick(loc_io::now_ms());
                 server.ota_tick(ticks);
                 server.log_tick(loc_io::now_ms());
+                if ticks > 0 && ticks.is_multiple_of(STATUS_INTERVAL.as_secs()) {
+                    for line in server.status_lines() {
+                        info!("{line}");
+                    }
+                }
                 ticks += 1;
             }
             _ = prune.tick() => {
