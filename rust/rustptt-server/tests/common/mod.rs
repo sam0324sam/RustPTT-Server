@@ -106,8 +106,26 @@ pub async fn connect_tls(addr: SocketAddr, id: &Identity) -> TestClient {
 /// Like `connect_tls`, but None when the server drops the connection before or during the
 /// TLS handshake (or it does not finish within the wait time).
 pub async fn try_connect_tls(addr: SocketAddr, id: &Identity) -> Option<TestClient> {
+    try_connect_tls_with(addr, id, None).await
+}
+
+/// Like `connect_tls`, with a small TCP receive buffer: a client that stops reading stalls the
+/// server's writer after a few KiB instead of after megabytes of kernel buffering.
+pub async fn connect_tls_small_rcvbuf(addr: SocketAddr, id: &Identity) -> TestClient {
+    try_connect_tls_with(addr, id, Some(4096)).await.expect("TLS connection")
+}
+
+async fn try_connect_tls_with(addr: SocketAddr, id: &Identity, rcvbuf: Option<u32>) -> Option<TestClient> {
     let connect = async {
-        let tcp = TcpStream::connect(addr).await.ok()?;
+        let tcp = match rcvbuf {
+            None => TcpStream::connect(addr).await.ok()?,
+            Some(size) => {
+                let sock = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() };
+                let sock = sock.ok()?;
+                sock.set_recv_buffer_size(size).ok()?;
+                sock.connect(addr).await.ok()?
+            }
+        };
         tokio_rustls::TlsConnector::from(Arc::new(client_config(id)))
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
             .await

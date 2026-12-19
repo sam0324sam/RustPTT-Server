@@ -434,5 +434,69 @@ async fn repeated_subscribe_keeps_the_phone_connected() {
     assert_eq!(last.members.len(), RADIOS);
     assert!(last.members.iter().all(|m| m.track.len() == POINTS as usize));
     assert!(alive(&mut phone).await);
-    assert!(!radios.is_empty());
+    drop(radios);
+}
+
+#[tokio::test]
+async fn logout_during_a_slow_snapshot_leaves_the_member_offline() {
+    const MEMBERS: usize = 64;
+    const POINTS: i64 = 2_000;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    // Full-day tracks for many members, so the snapshot spans several 256 KiB batches.
+    let now = now_ms();
+    let rows: Vec<(String, mp::RustpttFix)> = (0..MEMBERS)
+        .flat_map(|m| (0..POINTS).map(move |i| (format!("Member{m:02}"), fix(i as u64 + 1, now - POINTS + i))))
+        .collect();
+    srv.server.locations.lock().unwrap().merge(Default::default(), rows, now);
+    // "ZzRadio" sorts after every "MemberNN", so it is in the last batch.
+    let mut radio = connect_tls(srv.addr, &Identity::new()).await;
+    radio.login_as("ZzRadio", "", 1).await.unwrap();
+    assert_eq!(report(&mut radio, 1, vec![fix(1, now)]).await, Some(1));
+    let radio_session = radio.session;
+
+    // The phone subscribes and stops reading: the snapshot stalls after its first batches.
+    let mut phone = connect_tls_small_rcvbuf(srv.addr, &Identity::new()).await;
+    phone.login_as("Phone", "", 2).await.unwrap();
+    phone.send(MsgType::RustpttLocation, &loc(Kind::Subscribe)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(radio);
+    let deadline = Instant::now() + WAIT;
+    while srv.server.world.lock().unwrap().conns.contains_key(&radio_session) {
+        assert!(Instant::now() < deadline, "the radio's logout was not processed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // ZzRadio's session in every location message, in arrival order.
+    let mut seen: Vec<(Kind, u32)> = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_millis(1_000), phone.recv()).await {
+            Ok(Some((MsgType::RustpttLocation, b))) => {
+                let m = <mp::RustpttLocation as prost::Message>::decode(b).unwrap();
+                seen.extend(m.members.iter().filter(|x| x.name() == "ZzRadio").map(|x| (m.kind(), x.session())));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("phone was disconnected"),
+            Err(_) => break,
+        }
+    }
+    let snap_at = seen.iter().position(|e| *e == (Kind::Snapshot, radio_session)).expect("the snapshot names the radio online");
+    assert!(
+        seen[..snap_at].contains(&(Kind::Update, 0)),
+        "the logout UPDATE overtook the stalled snapshot (the case under test): {seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&(Kind::Update, 0)), "the phone must end with the radio offline: {seen:?}");
+}
+
+#[tokio::test]
+async fn unregister_aborts_the_snapshot_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let c = srv.server.register("127.0.0.1:1".parse().unwrap(), String::new(), tx, None);
+    let task = tokio::spawn(std::future::pending::<()>());
+    c.set_snapshot_task(task.abort_handle());
+    srv.server.unregister(&c, "test");
+    let joined = tokio::time::timeout(WAIT, task).await.expect("the task ends");
+    assert!(joined.unwrap_err().is_cancelled());
 }

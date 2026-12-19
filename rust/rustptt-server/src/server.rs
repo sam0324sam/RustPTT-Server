@@ -48,6 +48,8 @@ const SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
 pub const OUT_QUEUE: usize = 1024;
 /// Control bytes (`Out::Frame`) that may wait in one client's queue. A client over this is not
 /// reading and is disconnected. Bulk frames (OTA, map snapshots) and voice are not counted.
+/// Location `UPDATE`s are control frames and can each carry up to a day's track (~70 KB) after
+/// an outage, so a stalled phone would hit this only with ~30 radios replaying full days at once.
 pub const OUT_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// `TextMessage`s naming more `session` or `channel_id` targets than this are ignored.
 pub const MAX_TEXT_TARGETS: usize = 256;
@@ -92,6 +94,7 @@ impl OutQueue {
     fn release(&self, len: usize) {
         // Saturating, so an accounting slip can never wrap into a huge backlog.
         let mut cur = self.ctrl.load(Ordering::Acquire);
+        debug_assert!(cur >= len, "control bytes released ({len}) exceed those queued ({cur})");
         while let Err(actual) =
             self.ctrl.compare_exchange_weak(cur, cur.saturating_sub(len), Ordering::AcqRel, Ordering::Acquire)
         {
@@ -173,7 +176,7 @@ impl Client {
         }
         if let Err(e) = self.tx.try_send(Out::Frame(frame)) {
             self.queue.release(len);
-            if let mpsc::error::TrySendError::Full(_) = e {
+            if matches!(e, mpsc::error::TrySendError::Full(_)) && !self.cancel.is_cancelled() {
                 warn!(session = self.session, "outgoing queue full, disconnecting");
                 self.cancel.cancel();
             }
@@ -428,7 +431,7 @@ pub(crate) fn deliver_voice(udp: &UdpSocket, to: &Client, packet: &[u8]) {
 pub struct Server {
     pub cfg: Config,
     pub epoch: Instant,
-    pub world: Mutex<World>,
+    pub world: Arc<Mutex<World>>,
     store: Store,
     pub udp: Arc<UdpSocket>,
     udp_map: Mutex<HashMap<SocketAddr, Arc<Client>>>,
@@ -483,7 +486,7 @@ impl Server {
         Ok(Self {
             cfg,
             epoch: Instant::now(),
-            world: Mutex::new(World { channels, conns: HashMap::new(), next_session: 1, state }),
+            world: Arc::new(Mutex::new(World { channels, conns: HashMap::new(), next_session: 1, state })),
             store,
             udp,
             udp_map: Mutex::new(HashMap::new()),
@@ -1422,6 +1425,7 @@ impl Server {
                 }
                 Kind::Unsubscribe => {
                     u.subscribed = false;
+                    client.abort_snapshot();
                     return;
                 }
                 _ => {
@@ -1434,18 +1438,22 @@ impl Server {
 
         if let Some(online) = online {
             let members = self.locations().members(&online, m.since_ms());
+            let sent: Vec<(String, u32)> = members.iter().map(|m| (m.name().to_string(), m.session())).collect();
             let chunks = crate::location::snapshot_chunks(members, SNAPSHOT_MAX_BYTES);
             debug!(session = client.session, batches = chunks.len(), "location snapshot");
             let frames: Vec<Bytes> = chunks.iter().map(|chunk| frame(MsgType::RustpttLocation, chunk)).collect();
             // On the bulk path: a large snapshot waits for the phone to read instead of filling
-            // the control queue. A newer SUBSCRIBE replaces a snapshot still being sent.
-            let c = client.clone();
+            // the control queue. A newer SUBSCRIBE replaces a snapshot still being sent (aborted
+            // before the new one starts, so an old batch cannot follow the new reconcile).
+            client.abort_snapshot();
+            let (c, world, locations) = (client.clone(), self.world.clone(), self.locations.clone());
             let task = tokio::spawn(async move {
                 for f in frames {
                     if !c.send_wait(f).await {
                         return;
                     }
                 }
+                reconcile_snapshot(&world, &locations, &c, &sent);
             });
             client.set_snapshot_task(task.abort_handle());
             return;
@@ -1561,6 +1569,38 @@ fn merge_update(into: &mut mp::RustpttMember, newer: mp::RustpttMember) {
     if newer.health.is_some() {
         into.health = newer.health;
     }
+}
+
+/// Runs right after a snapshot's last batch is queued. Control `UPDATE`s overtake queued bulk
+/// batches, so a login or logout during the drain may have reached the phone before the batch
+/// that still names the old session. For every member whose session differs from the one in
+/// the snapshot (`sent`: name, session), queue `member(name, current session)` behind the last
+/// batch. The client queue is one FIFO, so these arrive after every batch. Done under `world`
+/// (with the non-blocking `send`), so a later login or logout publishes its own `UPDATE` after
+/// these.
+fn reconcile_snapshot(world: &Mutex<World>, locations: &Mutex<LocationStore>, client: &Arc<Client>, sent: &[(String, u32)]) {
+    let w = world.lock().unwrap();
+    let online: HashMap<String, u32> = w.authed().map(|(c, u)| (u.name.to_lowercase(), c.session)).collect();
+    let changed: Vec<(&str, u32)> = sent
+        .iter()
+        .filter_map(|(name, then)| {
+            let now = online.get(&name.to_lowercase()).copied().unwrap_or(0);
+            (now != *then).then_some((name.as_str(), now))
+        })
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    // Lock order world -> locations.
+    let members: Vec<mp::RustpttMember> = {
+        let locs = locations.lock().unwrap_or_else(PoisonError::into_inner);
+        changed.iter().filter_map(|(name, session)| locs.member(name, *session)).collect()
+    };
+    debug!(session = client.session, members = members.len(), "location snapshot reconciled");
+    for m in members {
+        send_update(std::slice::from_ref(client), m);
+    }
+    drop(w);
 }
 
 fn send_update(targets: &[Arc<Client>], member: mp::RustpttMember) {
