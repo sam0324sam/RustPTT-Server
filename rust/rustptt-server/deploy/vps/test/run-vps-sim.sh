@@ -264,7 +264,7 @@ echo "### rollback"
 # B is the bundle installed above. B2 is B with one byte more in the binary (still runnable) and
 # a marked unit, so it counts as another version. Bbad's "binary" is /bin/false: it never
 # becomes ready, so its install must roll back to B by itself.
-B=$(remote 'set -e; b=$(ls -td /root/rustptt-server-vps-*/ | head -n1); b=${b%/}
+B=$(remote 'set -e; b=$(ls -td /root/rustptt-server-*/ | head -n1); b=${b%/}
   rm -rf /root/rb-b2 /root/rb-bad
   cp -a "$b" /root/rb-b2; cp -a "$b" /root/rb-bad
   printf x >>/root/rb-b2/rustptt-server
