@@ -18,6 +18,8 @@ chmod 0700 "$dir"
 dest="$dir/rustptt-server-$(date +%Y%m%d).json"
 cp "$state" "$dir/.tmp"
 chmod 0600 "$dir/.tmp"
+# Flush the copy before the rename, so a power loss cannot leave an empty newest backup.
+sync "$dir/.tmp"
 mv -f "$dir/.tmp" "$dest"
 
 # Names sort by date, so the oldest come first; only our own pattern is ever touched.
