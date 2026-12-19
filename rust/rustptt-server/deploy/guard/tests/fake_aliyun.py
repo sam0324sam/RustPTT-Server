@@ -5,7 +5,8 @@ State: JSON file at $FAKE_ALIYUN_STATE.
 Faults: $FAKE_ALIYUN_FAULTS = {"errors": {"<Action>": "<ErrorCode>"}, "no_stock": ["<InstanceType>", ...],
                               "type_errors": {"<InstanceType>": "<ErrorCode>"},
                               "more_images": [{"ImageId": ..., "ImageName": ..., "CreationTime": ...}],
-                              "gone_images": ["<ImageId>", ...]}
+                              "gone_images": ["<ImageId>", ...],
+                              "fail_after_create": {"<InstanceType>": "<ErrorCode>"}}  # made it, then errored
 `--<Param>-FILE <path>` reads the value from the file, like the real CLI.
 
 Actions (extend here; add a handler to ACTIONS):
@@ -32,8 +33,8 @@ KINDS = {
 
 
 class Fail(Exception):
-    def __init__(self, code):
-        self.code = code
+    def __init__(self, code, commit=False):
+        self.code, self.commit = code, commit  # commit: the service did the work before it failed
 
 
 def tags(p):
@@ -98,6 +99,8 @@ def create_instance(st, p):
                SpotStrategy=p.get("SpotStrategy", "NoSpot"), ClientToken=token, **extra)
     if token:
         st["tokens"][token] = r["InstanceId"]
+    if p.get("InstanceType") in st["faults"].get("fail_after_create", {}):
+        raise Fail(st["faults"]["fail_after_create"][p["InstanceType"]], commit=True)
     return {"InstanceId": r["InstanceId"]}
 
 
@@ -218,6 +221,9 @@ def main(argv):
             raise Fail("InvalidAction.NotFound")
         out = ACTIONS[action](st, p)
     except Fail as e:
+        if e.commit:
+            del st["faults"]
+            json.dump(st, open(path, "w"))
         sys.stderr.write(f"ERROR: SDK.ServerError\nErrorCode: {e.code}\nMessage: fake {action}\n")
         return 1
     del st["faults"]

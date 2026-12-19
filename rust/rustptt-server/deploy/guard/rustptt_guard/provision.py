@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cloud import AuthError, CloudError, NoStock, Throttled, Transient
+from .cloud import CloudError, NoStock
 
 log = logging.getLogger("rustptt_guard")
 
@@ -178,10 +178,17 @@ def _image_gone(e) -> bool:
     return e.code.startswith("InvalidImageId") or e.code == "IncorrectImageStatus"
 
 
+def _not_this_type(e) -> bool:
+    """Errors that say this type/zone/disk/image combination cannot be had, so nothing was created."""
+    return (isinstance(e, NoStock) or _image_gone(e) or e.code in ("CategoryNotSupported", "Zone.NotOnSale")
+            or e.code.startswith(("InvalidInstanceType.", "InvalidSystemDiskCategory.", "InvalidSpotParam.",
+                                  "InvalidResourceType.")))
+
+
 def create_instance(cloud, cfg, st, keys: Keys, nonce="") -> None:
-    """Try each spot type, then each payg type. Any error that is about the type (no stock, not sold in the zone,
-    disk category...) moves on to the next one: a failed CreateInstance creates nothing. An auth error, throttling
-    or a transient failure (a timed-out call may have created something) stops at once."""
+    """Try each spot type, then each payg type. Only an error that says this type cannot be had (no stock, not
+    sold in the zone, disk category, spot parameters, image gone) moves on to the next one. Every other error stops
+    at once: after a timeout or a 5xx the instance may exist, and the next type would carry another ClientToken."""
     image = ensure_image(cloud, cfg, st)
     spot = dict(SpotStrategy="SpotAsPriceGo", SpotInterruptionBehavior="Terminate")
     plans = [(t, "spot", spot) for t in cfg.spot_types] + [(t, "payg", dict(SpotStrategy="NoSpot")) for t in cfg.payg_types]
@@ -203,9 +210,9 @@ def create_instance(cloud, cfg, st, keys: Keys, nonce="") -> None:
                                    InstanceName=f"rustptt-{cfg.name}", InternetMaxBandwidthOut=0, **extra,
                                    **{"SystemDisk.Category": cfg.disk_category, "SystemDisk.Size": cfg.system_disk_gb},
                                    **tag(cfg), **({"ClientToken": token} if token else {}), files={"UserData": ud_file})
-                except (AuthError, Throttled, Transient):
-                    raise
                 except CloudError as e:
+                    if not _not_this_type(e):
+                        raise
                     last = e
                     if may_repin and _image_gone(e):
                         may_repin = False

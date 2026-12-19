@@ -20,7 +20,12 @@ class CloudTest(unittest.TestCase):
             ("Forbidden.RAM", cloud.AuthError),
             ("NoPermission", cloud.AuthError),
             ("Throttling.User", cloud.Throttled),
-            ("ServiceUnavailable", cloud.Throttled),
+            ("ServiceUnavailable", cloud.Transient),  # a 5xx: the request may have been carried out
+            ("ServiceUnavailable.Maintenance", cloud.Transient),
+            ("InternalError", cloud.Transient),
+            ("InternalError.Dispatch", cloud.Transient),
+            ("SystemBusy", cloud.Transient),
+            ("UnknownError", cloud.Transient),
             ("OperationDenied.NoStock", cloud.NoStock),
             ("Zone.NotOnSale", cloud.NoStock),
             ("InvalidInstanceType.ValueNotSupported", cloud.NoStock),

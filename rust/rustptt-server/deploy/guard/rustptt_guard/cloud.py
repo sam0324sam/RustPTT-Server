@@ -40,8 +40,12 @@ def classify(returncode, stdout, stderr):
     code, msg = m.group(1), text.strip()[-200:]
     if code.startswith(("InvalidAccessKeyId", "SignatureDoesNotMatch", "Forbidden", "NoPermission")):
         return AuthError(code, msg)
-    if code.startswith("Throttling") or code == "ServiceUnavailable":
+    if code.startswith("Throttling"):
         return Throttled(code, msg)
+    # server-side failures (5xx): the request may still have been carried out, so it proves nothing either way.
+    # The CLI's error text has no HTTP status, so they are recognised by code.
+    if code.startswith(("InternalError", "ServiceUnavailable")) or code in ("SystemBusy", "UnknownError"):
+        return Transient(code, msg)
     if "NoStock" in code or code in _NOSTOCK:
         return NoStock(code, msg)
     if code.endswith(".NotFound"):

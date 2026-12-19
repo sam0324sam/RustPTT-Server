@@ -221,6 +221,30 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(self.step(), "deployed")
         self.assertEqual(len(self.instances()), 1)
 
+    def test_server_error_after_create_never_makes_a_second_instance(self):
+        class Blind:
+            def __init__(s, inner):
+                s.inner = inner
+
+            def call(s, product, action, **params):
+                if action == "DescribeInstances":
+                    return {"Instances": {"Instance": []}}
+                return s.inner.call(product, action, **params)
+
+        for blind in (False, True):
+            self.setUp()
+            self.st = store.SiteState(deployed_instance_id="i-old")
+            failing = make_api(self.dir, {"fail_after_create": {"t1": "InternalError"}})
+            self.step(failing)
+            self.assertEqual(self.step(failing), "api-error")  # the service made it, then answered 5xx
+            self.assertEqual([a[2] for a in failing.argvs].count("CreateInstance"), 1)  # no payg p1 attempt
+            self.assertEqual(len(self.instances()), 1)
+            if blind:  # the listing does not show it yet: two empty answers, then the same ClientToken again
+                self.step(Blind(self.api)); self.step(Blind(self.api))
+            self.steps_until("deployed")
+            self.assertEqual(len(self.instances()), 1)
+            self.assertEqual(self.st.instance_type, "t1")
+
     def test_repeated_create_returns_the_same_instance(self):
         class CreatesThenTimesOut(Hooked):
             def call(s, product, action, **params):

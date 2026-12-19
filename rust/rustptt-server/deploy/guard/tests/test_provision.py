@@ -206,6 +206,30 @@ class ProvisionTest(unittest.TestCase):
         self.assertEqual(e.exception.code, "InvalidSystemDiskCategory.ValueNotSupported")  # payg p1, the last plan
         self.assertEqual(len(self.creates(api)), 4)
 
+    def test_other_type_errors_try_the_next_type(self):
+        for code in ("InvalidInstanceType.NotSupported", "InvalidSpotParam.Foo", "CategoryNotSupported"):
+            self.setUp()
+            api = self.api({"type_errors": {"t1": code}})
+            provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+            provision.create_instance(api, self.cfg, self.st, self.keys())
+            self.assertEqual((self.st.instance_type, self.st.billing), ("t2", "spot"), code)
+
+    def test_unknown_error_stops_the_type_loop(self):
+        api = self.api({"type_errors": {"t1": "Foo.Bar"}})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        with self.assertRaises(cloud.CloudError) as e:
+            provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual(e.exception.code, "Foo.Bar")
+        self.assertEqual(len(self.creates(api)), 1)
+
+    def test_server_error_after_create_stops_the_type_loop(self):
+        api = self.api({"fail_after_create": {"t1": "InternalError"}})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        with self.assertRaises(cloud.Transient):
+            provision.create_instance(api, self.cfg, self.st, self.keys(), nonce="n1")
+        self.assertEqual(len(self.creates(api)), 1)
+        self.assertEqual(len(api.state()["instance"]), 1)
+
     def test_user_data_is_passed_by_file_not_argv(self):
         k = self.keys()
         api = self.api()
