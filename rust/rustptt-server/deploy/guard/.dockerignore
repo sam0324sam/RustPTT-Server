@@ -1,0 +1,4 @@
+tests
+sites
+**/__pycache__
+*.pyc

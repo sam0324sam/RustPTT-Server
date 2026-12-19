@@ -65,8 +65,10 @@ class Aliyun:
                 text = text.replace(v, "***")
         return text
 
+    # aliyun CLI 3.x refuses to run without --region ("region can't be empty") when there is no profile;
+    # --RegionId is the API parameter itself. Both carry the site region.
     def call(self, product, action, **params):
-        argv = [self.binary, product, action, "--RegionId", self.region]
+        argv = [self.binary, product, action, "--region", self.region, "--RegionId", self.region]
         for k, v in params.items():
             argv += [f"--{k}", str(v).lower() if isinstance(v, bool) else str(v)]
         try:

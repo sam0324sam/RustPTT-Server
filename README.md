@@ -217,6 +217,8 @@ status: users=2 udp=1 tcp=1 voice_dropped=0 resyncs=0 path_switches=2 denoise_pr
 從開發機打包並部署到 VPS（`package.sh`、`deploy.sh`）、資料碟、NAS 測試 VM 等細節見
 [`rust/rustptt-server/deploy/vps/README.md`](rust/rustptt-server/deploy/vps/README.md)。
 
+搶佔式 VPS 被回收時由 NAS 上的看守自動重建，見 [`rust/rustptt-server/deploy/guard/README.md`](rust/rustptt-server/deploy/guard/README.md)。
+
 ### Windows
 
 Windows 10／11 與 Windows Server（x64）。執行檔已靜態連結 C 執行階段，不必另裝 Visual C++ 可轉散發套件；降噪一樣內建。

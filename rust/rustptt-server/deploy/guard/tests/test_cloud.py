@@ -49,7 +49,7 @@ class CloudTest(unittest.TestCase):
 
         a = cloud.Aliyun("cn-x", {"K": "V"}, runner=runner)
         self.assertEqual(a.call("ecs", "DescribeInstances", PageSize=5), {"RequestId": "x"})
-        self.assertEqual(seen["argv"], ["aliyun", "ecs", "DescribeInstances", "--RegionId", "cn-x", "--PageSize", "5"])
+        self.assertEqual(seen["argv"], ["aliyun", "ecs", "DescribeInstances", "--region", "cn-x", "--RegionId", "cn-x", "--PageSize", "5"])
         self.assertEqual(seen["kw"]["timeout"], 60)
         self.assertEqual(seen["kw"]["env"], {"K": "V"})
 

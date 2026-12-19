@@ -1,0 +1,14 @@
+services:
+  rustptt-guard:
+    image: ghcr.io/sam0324sam/rustptt-guard:latest
+    init: true
+    env_file: .env
+    volumes:
+      - ./sites:/config/sites:ro
+      - ./data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
