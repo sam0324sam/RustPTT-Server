@@ -35,7 +35,7 @@ class ProvisionTest(unittest.TestCase):
         provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
         provision.ensure_keypair(api, self.cfg, self.keys())
         if not provision.adopt_instance(api, self.cfg, self.st):
-            provision.create_instance(api, self.cfg, self.st, provision.user_data(self.keys(), self.cfg))
+            provision.create_instance(api, self.cfg, self.st, self.keys())
         provision.bind_and_start(api, self.st, sleep=noop_sleep)
 
     def test_ensure_base_creates_each_resource_once(self):
@@ -80,7 +80,7 @@ class ProvisionTest(unittest.TestCase):
         api2 = make_api(d2, {"no_stock": ["t1", "t2"]})
         st2 = store.SiteState()
         provision.ensure_base(api2, self.cfg, st2, sleep=noop_sleep)
-        provision.create_instance(api2, self.cfg, st2, provision.user_data(self.keys(), self.cfg))
+        provision.create_instance(api2, self.cfg, st2, self.keys())
         inst = api2.state()["instance"][st2.instance_id]
         self.assertEqual((inst["InstanceType"], inst["SpotStrategy"]), ("p1", "NoSpot"))
         self.assertEqual((st2.instance_type, st2.billing), ("p1", "payg"))
@@ -89,7 +89,7 @@ class ProvisionTest(unittest.TestCase):
         api = self.api({"no_stock": ["t1", "t2", "p1"]})
         provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
         with self.assertRaises(cloud.NoStock):
-            provision.create_instance(api, self.cfg, self.st, provision.user_data(self.keys(), self.cfg))
+            provision.create_instance(api, self.cfg, self.st, self.keys())
         self.assertEqual(self.st.instance_id, "")
 
     def test_stale_bindings_released(self):
@@ -98,7 +98,7 @@ class ProvisionTest(unittest.TestCase):
         old = self.st.instance_id
         # a second instance appears while the old one (spot reclaim in flight) still holds the EIP
         self.st.instance_id = ""
-        provision.create_instance(api, self.cfg, self.st, provision.user_data(self.keys(), self.cfg))
+        provision.create_instance(api, self.cfg, self.st, self.keys())
         new = self.st.instance_id
         self.assertNotEqual(old, new)
         provision.bind_and_start(api, self.st, sleep=noop_sleep)
@@ -170,9 +170,88 @@ class ProvisionTest(unittest.TestCase):
         # and it is what CreateInstance receives, base64-encoded
         api = self.api()
         provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
-        provision.create_instance(api, self.cfg, self.st, ud)
+        provision.create_instance(api, self.cfg, self.st, k)
         sent = api.state()["instance"][self.st.instance_id]["UserData"]
         self.assertEqual(base64.b64decode(sent).decode(), ud)
+
+    def test_create_sends_the_zone(self):
+        api = self.api()
+        self.build(api)  # the fake, like the service, refuses a spot instance without ZoneId
+        self.assertEqual(api.state()["instance"][self.st.instance_id]["ZoneId"], "cn-x-a")
+
+    def creates(self, api):
+        return [a for a in api.argvs if a[2] == "CreateInstance"]
+
+    def test_type_error_tries_the_next_type(self):
+        api = self.api({"type_errors": {"t1": "InvalidInstanceType.ZoneNotSupported"}})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual((self.st.instance_type, self.st.billing), ("t2", "spot"))
+        self.assertEqual(len(self.creates(api)), 2)
+
+    def test_auth_error_stops_the_type_loop(self):
+        api = self.api({"type_errors": {"t1": "InvalidAccessKeyId.NotFound"}})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        with self.assertRaises(cloud.AuthError):
+            provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual(len(self.creates(api)), 1)
+        self.assertEqual(self.st.instance_id, "")
+
+    def test_every_type_failing_raises_the_last_error(self):
+        api = self.api({"type_errors": {"t1": "InvalidInstanceType.ZoneNotSupported", "t2": "CategoryNotSupported",
+                                        "p1": "InvalidSystemDiskCategory.ValueNotSupported"}})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        with self.assertRaises(cloud.CloudError) as e:
+            provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual(e.exception.code, "InvalidSystemDiskCategory.ValueNotSupported")  # payg p1, the last plan
+        self.assertEqual(len(self.creates(api)), 4)
+
+    def test_user_data_is_passed_by_file_not_argv(self):
+        k = self.keys()
+        api = self.api()
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        provision.create_instance(api, self.cfg, self.st, k)
+        ud = base64.b64encode(provision.user_data(k, self.cfg).encode()).decode()
+        argv = " ".join(self.creates(api)[0])
+        self.assertNotIn(ud, argv)
+        self.assertNotIn("--UserData ", argv)
+        self.assertIn("--UserData-FILE ", argv)
+        self.assertEqual(api.state()["instance"][self.st.instance_id]["UserData"], ud)
+        self.assertEqual(sorted(p.name for p in k.host_key.parent.iterdir() if "user-data" in p.name), [])  # removed
+
+    def test_image_is_pinned_in_the_state(self):
+        newer = {"ImageId": "deb13-newer", "ImageName": "debian_13_6_x64_20G_alibase_20260901.vhd",
+                 "CreationTime": "2026-09-01T00:00Z"}
+        api = self.api()
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual(self.st.image_id, "deb13-new")
+        api2 = self.api({"more_images": [newer]})
+        self.st.instance_id = ""
+        provision.create_instance(api2, self.cfg, self.st, self.keys())
+        self.assertEqual(api2.state()["instance"][self.st.instance_id]["ImageId"], "deb13-new")
+        self.assertNotIn("DescribeImages", [a[2] for a in api2.argvs])
+
+    def test_gone_pinned_image_is_resolved_again_once(self):
+        api = self.api({"gone_images": ["deb13-old"]})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        self.st.image_id = "deb13-old"
+        provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual(self.st.image_id, "deb13-new")
+        self.assertEqual(api.state()["instance"][self.st.instance_id]["ImageId"], "deb13-new")
+        self.assertEqual((self.st.instance_type, self.st.billing), ("t1", "spot"))
+
+    def test_adopt_prefers_the_known_instance(self):
+        api = self.api()
+        t = provision.tag(self.cfg)
+        a = api.call("ecs", "CreateInstance", InstanceType="t1", **t)["InstanceId"]
+        b = api.call("ecs", "CreateInstance", InstanceType="t1", **t)["InstanceId"]
+        self.st.instance_id = a
+        self.assertTrue(provision.adopt_instance(api, self.cfg, self.st))
+        self.assertEqual(self.st.instance_id, a)
+        self.st.instance_id = ""  # unknown: the newest, as the watch picks it
+        self.assertTrue(provision.adopt_instance(api, self.cfg, self.st))
+        self.assertEqual(self.st.instance_id, b)
 
 
 if __name__ == "__main__":

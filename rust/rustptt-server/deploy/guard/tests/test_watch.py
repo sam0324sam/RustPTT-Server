@@ -154,7 +154,7 @@ class WatchTest(unittest.TestCase):
         base = store.SiteState()
         provision.ensure_base(self.api, self.cfg, base, sleep=noop)
         provision.ensure_keypair(self.api, self.cfg, keys)
-        provision.create_instance(self.api, self.cfg, base, provision.user_data(keys, self.cfg))
+        provision.create_instance(self.api, self.cfg, base, keys)
         self.assertEqual(len(self.instances()), 1)  # Stopped, EIP not bound; the guard's state is empty
         self.st = store.SiteState(deployed_instance_id="i-old")  # a rebuild in progress: a stale id
         self.steps_until("deployed")
@@ -243,6 +243,20 @@ class WatchTest(unittest.TestCase):
         self.step(Blind(self.api))  # two empty answers: it does try again, with the same ClientToken
         self.assertEqual(len(self.instances()), 1)
 
+    def test_busy_site_is_left_alone(self):
+        cl = Raising(AssertionError("no cloud call while another command holds the site"))
+        with store.site_lock(self.data, "s1") as held:
+            self.assertTrue(held)
+            for _ in range(3):
+                self.assertEqual(self.step(cl), "busy")
+        self.assertEqual(cl.calls, [])
+        self.assertEqual(self.step(), "missing-1")  # released: back to work
+
+    def test_state_written_while_waiting_is_used(self):
+        self.st = store.SiteState(deployed_instance_id="i-old")
+        store.save(self.data, "s1", store.SiteState(deployed_instance_id="i-old", missing_streak=1))
+        self.assertEqual(self.step(), "created")  # the saved streak of 1 counts, not the stale in-memory 0
+
     def test_never_set_up_site_is_left_alone(self):
         self.st = store.SiteState()
         for _ in range(3):
@@ -298,6 +312,7 @@ class WatchTest(unittest.TestCase):
             self.assertEqual(len([t for t in self.sent if b in t]), 1)  # one notice, naming the extra
             self.assertEqual(len(self.instances()), 2)  # nothing deleted
             self.st.instance_id = ""  # unknown: the newest wins, in either order
+            store.save(self.data, "s1", self.st)  # the watch reads the state from disk once it holds the lock
             self.step(Order(self.api))
             self.assertEqual(self.st.instance_id, b)
 

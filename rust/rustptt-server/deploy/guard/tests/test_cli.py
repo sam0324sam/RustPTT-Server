@@ -74,6 +74,18 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("--state", installs[0])
         self.assertFalse(any("state-seed.json" in c and c.startswith("scp") for c in calls))
 
+    def test_redeploy_refuses_while_a_rebuild_is_unfinished(self):
+        calls = []
+        (self.data / "s1").mkdir()
+        store.save(self.data, "s1", store.SiteState(eip_ip="203.0.113.7", instance_id="i-new",
+                                                    deployed_instance_id="i-old"))
+        cfg = SiteConfig(name="s1", region="cn-x", zone="cn-x-a", server_version="1.0.0")
+        with self.assertRaises(SystemExit) as e:
+            cli.redeploy(cfg, Secrets("k", "s", "pw"), self.data, run=lambda argv, **kw: calls.append(argv),
+                         http_get=lambda url: self.fail("no download"), ping=lambda h, p: True, sleep=lambda s: None)
+        self.assertIn("watch", str(e.exception))
+        self.assertEqual(calls, [])
+
     def test_one_site_failing_does_not_stop_the_others(self):
         seen, sent = [], []
 

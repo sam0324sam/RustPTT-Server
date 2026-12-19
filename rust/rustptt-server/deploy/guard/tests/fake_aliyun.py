@@ -2,7 +2,11 @@
 """Fake `aliyun` CLI for tests: `fake_aliyun.py <product> <Action> --Param value ...`.
 
 State: JSON file at $FAKE_ALIYUN_STATE.
-Faults: $FAKE_ALIYUN_FAULTS = {"errors": {"<Action>": "<ErrorCode>"}, "no_stock": ["<InstanceType>", ...]}
+Faults: $FAKE_ALIYUN_FAULTS = {"errors": {"<Action>": "<ErrorCode>"}, "no_stock": ["<InstanceType>", ...],
+                              "type_errors": {"<InstanceType>": "<ErrorCode>"},
+                              "more_images": [{"ImageId": ..., "ImageName": ..., "CreationTime": ...}],
+                              "gone_images": ["<ImageId>", ...]}
+`--<Param>-FILE <path>` reads the value from the file, like the real CLI.
 
 Actions (extend here; add a handler to ACTIONS):
   ECS : DescribeInstances CreateInstance StartInstance DeleteInstance
@@ -77,12 +81,18 @@ def describe(kind):
 def create_instance(st, p):
     if p.get("InstanceType") in st["faults"].get("no_stock", []):
         raise Fail("OperationDenied.NoStock")
+    if p.get("InstanceType") in st["faults"].get("type_errors", {}):
+        raise Fail(st["faults"]["type_errors"][p["InstanceType"]])
+    if p.get("SpotStrategy", "NoSpot") != "NoSpot" and not p.get("ZoneId"):
+        raise Fail("InvalidSpotParam.EmptyZoneID")
+    if p.get("ImageId") in st["faults"].get("gone_images", []):
+        raise Fail("InvalidImageId.NotFound")
     if "VSwitchId" in p and get(st, "vswitch", p["VSwitchId"])["Status"] != "Available":
         raise Fail("IncorrectVSwitchStatus")
     token = p.get("ClientToken")
     if token and token in st.setdefault("tokens", {}):  # the real service: same token, same instance
         return {"InstanceId": st["tokens"][token]}
-    extra = {k: p.get(k) for k in ("UserData", "KeyPairName", "ImageId", "SecurityGroupId", "VSwitchId",
+    extra = {k: p.get(k) for k in ("UserData", "KeyPairName", "ImageId", "SecurityGroupId", "VSwitchId", "ZoneId",
                                    "SpotInterruptionBehavior", "SystemDisk.Category", "SystemDisk.Size")}
     r = create(st, "instance", p, Status="Stopped", CreationTime=f"2026-01-01T00:{st['n'] + 1:02d}Z", InstanceType=p.get("InstanceType"),
                SpotStrategy=p.get("SpotStrategy", "NoSpot"), ClientToken=token, **extra)
@@ -164,6 +174,8 @@ def describe_images(st, p):
     imgs += [{"ImageId": "deb13-old", "ImageName": "debian_13_5_x64_20G_alibase_20260101.vhd", "CreationTime": "2026-01-01T00:00Z"},
              {"ImageId": "deb12-new", "ImageName": "debian_12_9_x64_20G_alibase_20260701.vhd", "CreationTime": "2026-07-01T00:00Z"},
              {"ImageId": "deb13-new", "ImageName": "debian_13_5_x64_20G_alibase_20260601.vhd", "CreationTime": "2026-06-01T00:00Z"}]
+    imgs += st["faults"].get("more_images", [])
+    imgs = [i for i in imgs if i["ImageId"] not in st["faults"].get("gone_images", [])]
     size, n = int(p.get("PageSize", 10)), int(p.get("PageNumber", 1))
     return {"TotalCount": len(imgs), "Images": {"Image": imgs[(n - 1) * size:n * size]}}
 
@@ -187,7 +199,12 @@ ACTIONS = {
 
 def main(argv):
     action = argv[2]
-    p = {argv[i][2:]: argv[i + 1] for i in range(3, len(argv) - 1, 2)}
+    p = {}
+    for i in range(3, len(argv) - 1, 2):
+        k, v = argv[i][2:], argv[i + 1]
+        if k.endswith("-FILE"):
+            k, v = k[:-len("-FILE")], open(v).read()
+        p[k] = v
     path = os.environ["FAKE_ALIYUN_STATE"]
     st = {"n": 0, **{k: {} for k in KINDS}}
     if os.path.exists(path):
@@ -218,10 +235,14 @@ def make_api(tmpdir, faults=None):
     if faults:
         env["FAKE_ALIYUN_FAULTS"] = json.dumps(faults)
 
+    argvs = []
+
     def runner(argv, **kw):
+        argvs.append(list(argv))
         return subprocess.run([sys.executable, os.path.abspath(__file__)] + argv[1:], **kw)
 
     api = cloud.Aliyun("cn-x", env, runner=runner)
+    api.argvs = argvs  # every command line the guard ran
 
     def state():
         if not os.path.exists(path):

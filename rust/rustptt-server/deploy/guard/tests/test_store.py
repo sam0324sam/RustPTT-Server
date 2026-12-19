@@ -19,6 +19,19 @@ class StoreTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE((d / "s1" / "state.json").stat().st_mode), 0o600)
             self.assertEqual([p.name for p in (d / "s1").iterdir()], ["state.json"])
 
+    def test_site_lock_excludes_a_second_holder(self):
+        with tempfile.TemporaryDirectory() as d:
+            waits = []
+            with store.site_lock(d, "s1") as first:
+                self.assertTrue(first)
+                with store.site_lock(d, "s1", wait=5, sleep=waits.append, clock=lambda: sum(waits)) as second:
+                    self.assertFalse(second)
+                self.assertTrue(waits)  # it did wait, then gave up
+                with store.site_lock(d, "s2") as other:
+                    self.assertTrue(other)  # sites are independent
+            with store.site_lock(d, "s1") as again:
+                self.assertTrue(again)
+
     def test_pause_flag(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

@@ -4,12 +4,15 @@ import fnmatch
 import hashlib
 import json
 import logging
+import os
 import subprocess
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cloud import CloudError, NoStock
+from .cloud import AuthError, CloudError, NoStock, Throttled, Transient
 
 log = logging.getLogger("rustptt_guard")
 
@@ -113,11 +116,11 @@ def user_data(keys: Keys, cfg) -> str:
 
 
 def adopt_instance(cloud, cfg, st) -> bool:
-    """Use the site's existing instance, if any (found by tag)."""
-    inst = _first(cloud, "ecs", "DescribeInstances", "Instances", "Instance", **tag(cfg))
-    if inst:
-        adopt(st, inst)
-    return inst is not None
+    """Use the site's existing instance, if any (found by tag; picked the same way as the watch does)."""
+    items = _items(cloud.call("ecs", "DescribeInstances", **tag(cfg)), "Instances", "Instance")
+    if items:
+        adopt(st, pick(items, st))
+    return bool(items)
 
 
 def pick(items, st):
@@ -161,28 +164,74 @@ def find_image(cloud, cfg) -> str:
     return max(ok, key=lambda i: i.get("CreationTime", ""))["ImageId"]
 
 
-def create_instance(cloud, cfg, st, user_data, nonce="") -> None:
-    image = cfg.image_id or find_image(cloud, cfg)
-    common = dict(ImageId=image, SecurityGroupId=st.sg_id, VSwitchId=st.vswitch_id, KeyPairName=keypair_name(cfg),
-                  InstanceName=f"rustptt-{cfg.name}", InternetMaxBandwidthOut=0,
-                  **{"SystemDisk.Category": cfg.disk_category, "SystemDisk.Size": cfg.system_disk_gb},
-                  UserData=base64.b64encode(user_data.encode()).decode(), **tag(cfg))
+def ensure_image(cloud, cfg, st, fresh=False) -> str:
+    """The image to create from: the configured id, else the one resolved once and pinned in the state, so a
+    rebuild months later does not pick up a newer image that merely matches the pattern."""
+    if cfg.image_id:
+        return cfg.image_id
+    if fresh or not st.image_id:
+        st.image_id = find_image(cloud, cfg)
+    return st.image_id
+
+
+def _image_gone(e) -> bool:
+    return e.code.startswith("InvalidImageId") or e.code == "IncorrectImageStatus"
+
+
+def create_instance(cloud, cfg, st, keys: Keys, nonce="") -> None:
+    """Try each spot type, then each payg type. Any error that is about the type (no stock, not sold in the zone,
+    disk category...) moves on to the next one: a failed CreateInstance creates nothing. An auth error, throttling
+    or a transient failure (a timed-out call may have created something) stops at once."""
+    image = ensure_image(cloud, cfg, st)
     spot = dict(SpotStrategy="SpotAsPriceGo", SpotInterruptionBehavior="Terminate")
     plans = [(t, "spot", spot) for t in cfg.spot_types] + [(t, "payg", dict(SpotStrategy="NoSpot")) for t in cfg.payg_types]
     last = NoStock("NoStock", "no instance type configured")
-    for itype, billing, extra in plans:
-        try:
-            # same nonce, same plan -> same ClientToken: a repeated call returns the instance it already made
-            token = hashlib.sha1(f"{cfg.name}|{nonce}|{itype}|{billing}".encode()).hexdigest() if nonce else None
-            r = cloud.call("ecs", "CreateInstance", InstanceType=itype, **extra, **common,
-                           **({"ClientToken": token} if token else {}))
-        except NoStock as e:
-            log.info("no stock for %s (%s)", itype, billing)
-            last = e
-            continue
-        st.instance_id, st.instance_type, st.billing = r["InstanceId"], itype, billing
-        return
+    may_repin = not cfg.image_id
+    # UserData holds the host private key: hand it to the CLI in a 0600 file, never on the command line
+    fd, ud_file = tempfile.mkstemp(prefix="user-data-", dir=keys.host_key.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(base64.b64encode(user_data(keys, cfg).encode()).decode())
+        for itype, billing, extra in plans:
+            for _ in range(2):  # a second go only after the pinned image turned out to be gone
+                # same nonce, same plan -> same ClientToken: a repeated call returns the instance it already made
+                plan = f"{cfg.name}|{nonce}|{itype}|{billing}|{image}"
+                token = hashlib.sha1(plan.encode()).hexdigest() if nonce else None
+                try:
+                    r = cloud.call("ecs", "CreateInstance", InstanceType=itype, ZoneId=cfg.zone, ImageId=image,
+                                   SecurityGroupId=st.sg_id, VSwitchId=st.vswitch_id, KeyPairName=keypair_name(cfg),
+                                   InstanceName=f"rustptt-{cfg.name}", InternetMaxBandwidthOut=0, **extra,
+                                   **{"SystemDisk.Category": cfg.disk_category, "SystemDisk.Size": cfg.system_disk_gb},
+                                   **tag(cfg), **({"ClientToken": token} if token else {}), files={"UserData": ud_file})
+                except (AuthError, Throttled, Transient):
+                    raise
+                except CloudError as e:
+                    last = e
+                    if may_repin and _image_gone(e):
+                        may_repin = False
+                        old, image = image, ensure_image(cloud, cfg, st, fresh=True)
+                        log.info("image %s is gone (%s), now using %s", old, e.code, image)
+                        if image != old:
+                            continue
+                    log.info("%s (%s) failed: %s, trying the next type", itype, billing, e.code)
+                    break
+                st.instance_id, st.instance_type, st.billing = r["InstanceId"], itype, billing
+                return
+    finally:
+        os.unlink(ud_file)
     raise last
+
+
+def create_with_token(cloud, cfg, st, keys: Keys, save) -> None:
+    """create_instance with a nonce saved before the call: if the call times out or the process dies, the next
+    attempt carries the same ClientToken and the service returns the instance it already made."""
+    st.create_nonce = st.create_nonce or uuid.uuid4().hex
+    ensure_image(cloud, cfg, st)
+    save()
+    try:
+        create_instance(cloud, cfg, st, keys, nonce=st.create_nonce)
+    finally:
+        save()  # also keeps an image re-resolved during a failed attempt
 
 
 def _instance(cloud, st):

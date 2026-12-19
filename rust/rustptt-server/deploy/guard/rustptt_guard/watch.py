@@ -2,7 +2,6 @@
 import logging
 import subprocess
 import time
-import uuid
 from pathlib import Path
 
 from . import config, deploy, provision, store
@@ -14,8 +13,8 @@ log = logging.getLogger("rustptt_guard")
 
 def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=time.sleep,
          run=subprocess.run, http_get=deploy.http_get, ping=deploy.udp_ping) -> str:
-    """One round for one site. Returns what it did: skip-paused, api-error, wait, missing-1, created,
-    started, deployed, ok or failed."""
+    """One round for one site. Returns what it did: skip-paused, not-set-up, busy, api-error, wait, missing-1,
+    created, started, deployed, ok or failed."""
     name = cfg.name
 
     def paused():
@@ -34,6 +33,19 @@ def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=
         return "skip-paused"
     if not st.deployed_instance_id:  # `up` owns the first build (and lost state): the watch only rebuilds
         return "not-set-up"
+    with store.site_lock(data_dir, name) as held:
+        if not held:  # `up` or `redeploy` is working on this site: leave it to them this round
+            return "busy"
+        store.reload(data_dir, name, st)  # what they wrote is the truth now
+        if not st.deployed_instance_id:
+            return "not-set-up"
+        return _reconcile(cloud, cfg, st, notifier, data_dir, clock, sleep, run, http_get, ping, secrets,
+                          paused, save, api_error)
+
+
+def _reconcile(cloud, cfg, st, notifier, data_dir, clock, sleep, run, http_get, ping, secrets, paused, save,
+               api_error):
+    name = cfg.name
     try:
         r = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg))
         if "Instances" not in r:  # only an explicit empty list counts as "gone"
@@ -94,12 +106,9 @@ def _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save):
     # whatever happens to this call (timeout, crash), the next attempt must be re-earned by two fresh empty
     # answers, and a repeated call carries the same ClientToken so the service returns the instance it made
     st.missing_streak = 0
-    st.create_nonce = st.create_nonce or uuid.uuid4().hex
-    save()
-    provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg), nonce=st.create_nonce)
-    save()
+    provision.create_with_token(cloud, cfg, st, keys, save)
     if st.billing == "payg":
-        notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式無庫存，改開按量付費 {st.instance_type}")
+        notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式都開不成（無庫存或不支援），改開按量付費 {st.instance_type}")
     return "created"
 
 

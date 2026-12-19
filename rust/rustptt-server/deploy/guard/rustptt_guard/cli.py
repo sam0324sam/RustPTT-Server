@@ -14,43 +14,74 @@ from .notify import Notifier
 
 log = logging.getLogger("rustptt_guard")
 
+LOCK_WAIT = 600  # seconds `up` / `redeploy` wait for the watch to finish its round on the site
+
+
+def _busy(name):
+    return SystemExit(f"{name}: 監控（或另一個指令）正在處理這個站點，一直沒有結束；請等它完成再試")
+
 
 def up(cfg, secrets, data_dir, cloud, notifier, *, run=subprocess.run, http_get=deploy.http_get,
-       ping=deploy.udp_ping, sleep=time.sleep):
+       ping=deploy.udp_ping, sleep=time.sleep, lock_wait=LOCK_WAIT):
     site = Path(data_dir) / cfg.name
     if not (site / "state-seed.json").exists():
         raise SystemExit(f"{site / 'state-seed.json'} is missing: put the server state seed there first, then run up again")
     if not secrets.server_password:
         raise config.ConfigError("RUSTPTT_SERVER_PASSWORD is not set")
+    if store.is_paused(data_dir, cfg.name):
+        raise SystemExit(f"{cfg.name} 已暫停：up 不會解除暫停，請先執行 resume {cfg.name} 再 up")
+    with store.site_lock(data_dir, cfg.name, lock_wait) as held:
+        if not held:
+            raise _busy(cfg.name)
+        _up(cfg, secrets, data_dir, cloud, notifier, run, http_get, ping, sleep)
+
+
+def _up(cfg, secrets, data_dir, cloud, notifier, run, http_get, ping, sleep):
+    site = Path(data_dir) / cfg.name
     started = time.time()
     st = store.load(data_dir, cfg.name)
+
+    def save():
+        store.save(data_dir, cfg.name, st)
+
     keys = provision.ensure_keys(data_dir, cfg.name)
     provision.ensure_base(cloud, cfg, st, sleep=sleep)
     provision.write_known_hosts(keys, st.eip_ip)
-    store.save(data_dir, cfg.name, st)
+    save()
     provision.ensure_keypair(cloud, cfg, keys)
-    if not provision.adopt_instance(cloud, cfg, st):
-        provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg))
-        store.save(data_dir, cfg.name, st)
+    if provision.adopt_instance(cloud, cfg, st):
+        provision.ensure_image(cloud, cfg, st)  # pin the image for later rebuilds (a no-op once pinned)
+        save()
+    else:
+        provision.create_with_token(cloud, cfg, st, keys, save)
         if st.billing == "payg":
-            notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式無庫存，改開按量付費 {st.instance_type}")
+            notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式都開不成（無庫存或不支援），改開按量付費 {st.instance_type}")
     provision.bind_and_start(cloud, st, sleep=sleep)
     bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
     deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep)
     if not wait_ping(ping, st.eip_ip, cfg.port, sleep):
         raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
-    st.deployed_instance_id = st.instance_id
-    store.save(data_dir, cfg.name, st)
+    st.deployed_instance_id, st.create_nonce = st.instance_id, ""  # the next rebuild gets a fresh ClientToken
+    save()
     notifier.send("up-done", f"RustPTT {cfg.name} 建置完成: {st.eip_ip}, {st.instance_type} ({st.billing}), "
                   f"{int(time.time() - started)} 秒", dedupe_s=0)
 
 
 def redeploy(cfg, secrets, data_dir, *, run=subprocess.run, http_get=deploy.http_get, ping=deploy.udp_ping,
-             sleep=time.sleep):
+             sleep=time.sleep, lock_wait=LOCK_WAIT):
     """Install the configured version over the running server. The state stays as it is (no seed import)."""
+    with store.site_lock(data_dir, cfg.name, lock_wait) as held:
+        if not held:
+            raise _busy(cfg.name)
+        _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep)
+
+
+def _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep):
     st = store.load(data_dir, cfg.name)
     if not st.eip_ip:
         raise SystemExit(f"{cfg.name}: no server yet, run up first")
+    if st.instance_id != st.deployed_instance_id:
+        raise SystemExit(f"{cfg.name}: 監控正在重建（實例 {st.instance_id} 還沒部署完），請等 watch 完成再 redeploy")
     if not secrets.server_password:
         raise config.ConfigError("RUSTPTT_SERVER_PASSWORD is not set")
     provision.write_known_hosts(provision.ensure_keys(data_dir, cfg.name), st.eip_ip)

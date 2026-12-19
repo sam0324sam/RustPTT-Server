@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 
-from rustptt_guard import cli, deploy, provision, store
+from rustptt_guard import cli, deploy, provision, store, watch
 from rustptt_guard.config import SiteConfig, Secrets
 from fake_aliyun import make_api
 
@@ -158,9 +158,9 @@ class UpTest(unittest.TestCase):
                 self.sent.append((key, text))
         self.notifier = N()
 
-    def up(self):
+    def up(self, **kw):
         cli.up(self.cfg, self.secrets, self.data, self.api, self.notifier, run=self.runs,
-               http_get=release().__getitem__, ping=lambda h, p: True, sleep=lambda s: None)
+               http_get=release().__getitem__, ping=lambda h, p: True, sleep=lambda s: None, **kw)
 
     def seed(self):
         (self.data / "s1").mkdir(parents=True, exist_ok=True)
@@ -186,6 +186,48 @@ class UpTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertIn("203.0.113", self.sent[0][1])
         self.assertEqual(self.runs.calls[0][0][0], "ssh")
+
+    def test_up_create_carries_a_client_token(self):
+        self.seed()
+        self.up()
+        st = store.load(self.data, "s1")
+        self.assertTrue(self.api.state()["instance"][st.instance_id]["ClientToken"])
+        self.assertEqual(st.create_nonce, "")  # deployed: the next rebuild gets a fresh token
+
+    def test_up_refuses_a_paused_site(self):
+        self.seed()
+        store.set_paused(self.data, "s1", True)
+        with self.assertRaises(SystemExit) as e:
+            self.up()
+        self.assertIn("resume", str(e.exception))
+        self.assertEqual(self.api.state(), {})
+
+    def test_up_gives_up_when_the_site_stays_busy(self):
+        self.seed()
+        with store.site_lock(self.data, "s1") as held:
+            self.assertTrue(held)
+            with self.assertRaises(SystemExit) as e:
+                self.up(lock_wait=0)
+        self.assertIn("s1", str(e.exception))
+        self.assertEqual(self.api.state(), {})
+        self.assertEqual(self.runs.calls, [])
+
+    def test_rebuild_uses_the_image_pinned_by_up(self):
+        self.seed()
+        self.up()
+        st = store.load(self.data, "s1")
+        self.assertEqual(st.image_id, "deb13-new")
+        self.api.call("ecs", "DeleteInstance", InstanceId=st.instance_id)  # reclaimed
+        newer = {"ImageId": "deb13-newer", "ImageName": "debian_13_6_x64_20G_alibase_20260901.vhd",
+                 "CreationTime": "2026-09-01T00:00Z"}
+        api2 = make_api(str(self.cloud_dir), {"more_images": [newer]})
+        self.assertEqual(provision.find_image(api2, self.cfg), "deb13-newer")
+        seen = []
+        for _ in range(3):
+            seen.append(watch.step(api2, self.cfg, st, self.secrets, self.notifier, self.data, sleep=lambda s: None,
+                                   run=self.runs, http_get=release().__getitem__, ping=lambda h, p: True))
+        self.assertEqual(seen, ["missing-1", "created", "deployed"])
+        self.assertEqual(api2.state()["instance"][st.instance_id]["ImageId"], "deb13-new")
 
 
 if __name__ == "__main__":

@@ -67,10 +67,14 @@ class Aliyun:
 
     # aliyun CLI 3.x refuses to run without --region ("region can't be empty") when there is no profile;
     # --RegionId is the API parameter itself. Both carry the site region.
-    def call(self, product, action, **params):
+    # files={"Param": path}: the CLI reads that parameter's value from the file (`--Param-FILE path`), which
+    # keeps a secret value off the command line, where any process on the host could read it.
+    def call(self, product, action, files=None, **params):
         argv = [self.binary, product, action, "--region", self.region, "--RegionId", self.region]
         for k, v in params.items():
             argv += [f"--{k}", str(v).lower() if isinstance(v, bool) else str(v)]
+        for k, path in (files or {}).items():
+            argv += [f"--{k}-FILE", str(path)]
         try:
             r = self.runner(argv, capture_output=True, text=True, timeout=60, env=self.env)
         except FileNotFoundError:
