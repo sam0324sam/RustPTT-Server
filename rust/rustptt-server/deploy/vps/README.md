@@ -42,6 +42,12 @@ CI builds the same bundle on every push to master. Download it with:
 gh run download -n rustptt-server-vps-x86_64
 ```
 
+Tagged releases (`server-v*`, built by `.github/workflows/rs-server-release.yml`) attach the
+same bundle for x86_64 and aarch64 (`rustptt-server-<version>-linux-<arch>.tar.gz`), built
+with `package.sh --arch <arch> --name ...`. Deploy one with
+`deploy.sh --bundle rustptt-server-<version>-linux-aarch64.tar.gz [options] root@VPS_IP`;
+install.sh refuses a bundle whose architecture does not match the machine.
+
 ## On the VPS
 
 ```bash

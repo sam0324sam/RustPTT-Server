@@ -1,0 +1,3 @@
+# Shipped to Windows users as-is: cmd.exe needs CRLF batch files.
+*.bat text eol=crlf
+*.txt text eol=crlf

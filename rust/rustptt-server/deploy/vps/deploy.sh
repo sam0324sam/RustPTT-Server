@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Copies the newest VPS bundle to a Debian 13 server and runs install.sh there.
 #
-#   deploy.sh [--build] [--state-from-nas] [install.sh options...] root@HOST
+#   deploy.sh [--build | --bundle FILE] [--state-from-nas] [install.sh options...] root@HOST
 #
-#   --build           run package.sh first (otherwise the newest rust/dist bundle is used)
+#   --build           run package.sh first (otherwise the newest rust/dist x86_64 bundle is used)
+#   --bundle FILE     deploy this bundle (.tar.gz) instead, e.g. an aarch64 or release bundle
 #   --state-from-nas  copy the live state (certificate, SuperUser hash, channels) from the NAS
 #                     container straight to the VPS; it is never written on this PC.
 #                     NAS_SSH (default "nas") and NAS_CONTAINER (default "rustptt-rs") pick
@@ -18,22 +19,29 @@ dist=$(cd "$deploy_dir/../../.." && pwd)/dist
 build=0
 state_from_nas=0
 ota_key_local=
+bundle=
 args=()
 while [ $# -gt 1 ]; do
   case "$1" in
     --build) build=1; shift ;;
+    --bundle) bundle=${2:?}; shift 2 ;;
     --state-from-nas) state_from_nas=1; shift ;;
     --ota-key) ota_key_local=${2:?}; shift 2 ;;
     *) args+=("$1"); shift ;;
   esac
 done
-[ $# -eq 1 ] || { sed -n "2,15p" "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -eq 1 ] || { sed -n "2,16p" "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 host=$1
 read -r -a ssh_opts <<<"${SSH_OPTS:-}"
 
-[ "$build" -eq 0 ] || "$deploy_dir/package.sh" >/dev/null
-bundle=$(ls -t "$dist"/rustptt-server-vps-x86_64-*.tar.gz 2>/dev/null | head -n1 || true)
-[ -n "$bundle" ] || { echo "no bundle in $dist; run with --build" >&2; exit 1; }
+if [ -n "$bundle" ]; then
+  [ "$build" -eq 0 ] || { echo "--build and --bundle exclude each other" >&2; exit 2; }
+  [ -f "$bundle" ] || { echo "no such bundle: $bundle" >&2; exit 1; }
+else
+  [ "$build" -eq 0 ] || "$deploy_dir/package.sh" >/dev/null
+  bundle=$(ls -t "$dist"/rustptt-server-vps-x86_64-*.tar.gz 2>/dev/null | head -n1 || true)
+  [ -n "$bundle" ] || { echo "no bundle in $dist; run with --build" >&2; exit 1; }
+fi
 name=$(basename "$bundle" .tar.gz)
 echo "==> $name -> $host"
 

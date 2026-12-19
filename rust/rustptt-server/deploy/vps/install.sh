@@ -178,8 +178,14 @@ check_disk_has_marker() {
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 command -v systemctl >/dev/null || die "systemd is required"
-[ "$(uname -m)" = x86_64 ] || die "this bundle is for x86_64, machine is $(uname -m)"
 [ -x "$here/rustptt-server" ] || die "rustptt-server binary not found next to install.sh"
+# The bundle's architecture is the binary's ELF e_machine (bytes 18-19, little endian).
+case "$(od -An -tx1 -j18 -N2 "$here/rustptt-server" | tr -d ' \n')" in
+  3e00) bundle_arch=x86_64 ;;
+  b700) bundle_arch=aarch64 ;;
+  *) bundle_arch=unknown ;;
+esac
+[ "$(uname -m)" = "$bundle_arch" ] || die "this bundle is for $bundle_arch, machine is $(uname -m)"
 [ -z "$state_src" ] || [ -f "$state_src" ] || die "state file $state_src not found"
 [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "bad --port $port"
 [[ "$swap_mb" =~ ^[0-9]+$ ]] || die "bad --swap-mb $swap_mb"

@@ -10,6 +10,7 @@
 #   run-vps-sim.sh [--keep] [deploy.sh options...]
 #     --keep  leave the container running afterwards (RustPTT on this PC's port 64748)
 # Example: run-vps-sim.sh --server-password 5566 --state-from-nas
+#          run-vps-sim.sh --bundle rust/dist/<bundle>.tar.gz --server-password ci-test
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)

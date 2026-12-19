@@ -1,0 +1,206 @@
+name: Release pure-Rust RustPTT-Server
+
+# A `server-v<version>` tag (version = rust/rustptt-server/Cargo.toml) builds every download,
+# tests it, publishes a GitHub release and pushes the Docker image as :<version> and :latest.
+# workflow_dispatch is the dry run: the same builds and tests, results kept as workflow
+# artifacts, but no release and no image pushed.
+on:
+  push:
+    tags: ['server-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rs-server-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/sam0324sam/rustptt-server-rs
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Version from Cargo.toml (must match the tag)
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/rustptt-server/Cargo.toml | head -n1)
+          [ -n "$version" ] || { echo "::error::no version in rust/rustptt-server/Cargo.toml"; exit 1; }
+          release=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "server-v$version" ] || {
+              echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version (expected server-v$version)"; exit 1; }
+            release=true
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "release=$release" >>"$GITHUB_OUTPUT"
+          echo "version $version, release $release"
+
+  linux:
+    # Static musl bundle per architecture, built natively with the same scripts as on the
+    # dev PC, then installed (fresh + upgrade) into a simulated systemd Debian 13 VPS.
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      NAME: rustptt-server-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build bundle
+        run: rust/rustptt-server/deploy/vps/package.sh --arch ${{ matrix.arch }} --name "$NAME"
+      - name: Inspect bundle
+        run: |
+          tar -tzvf "rust/dist/$NAME.tar.gz"
+          tmp=$(mktemp -d) && tar -xzf "rust/dist/$NAME.tar.gz" -C "$tmp"
+          file "$tmp/$NAME/rustptt-server"
+          file "$tmp/$NAME/rustptt-server" | grep -q 'statically linked' || { echo "::error::binary is not static"; exit 1; }
+          (cd "$tmp/$NAME" && sha256sum -c SHA256SUMS && cat VERSION)
+      - name: Install into a simulated Debian 13 VPS
+        run: rust/rustptt-server/deploy/vps/test/run-vps-sim.sh --bundle "rust/dist/$NAME.tar.gz" --server-password ci-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: rust/dist/${{ env.NAME }}.tar.gz
+          if-no-files-found: error
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    env:
+      NAME: rustptt-server-${{ needs.meta.outputs.version }}-windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/rustptt-server
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-opus-x64-windows-static-v1
+      - name: Build zip
+        shell: pwsh
+        run: rust/rustptt-server/deploy/windows/package.ps1 -Name $env:NAME -OutDir rust/dist
+      - name: Start the server from the zip
+        shell: pwsh
+        run: rust/rustptt-server/deploy/windows/smoke-test.ps1 -Zip "rust/dist/$env:NAME.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: rust/dist/${{ env.NAME }}.zip
+          if-no-files-found: error
+
+  docker:
+    needs: meta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build amd64 image into the local Docker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: rust/rustptt-server/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          cache-from: type=gha,scope=rs-server
+      - name: Run the image
+        run: rust/rustptt-server/deploy/ci/docker-smoke-test.sh "$IMAGE:$VERSION"
+      - name: Save amd64 image for docker load
+        run: |
+          mkdir -p rust/dist
+          docker save "$IMAGE:$VERSION" | gzip >"rust/dist/rustptt-server-$VERSION-docker-amd64.tar.gz"
+          ls -l rust/dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-amd64
+          path: rust/dist/rustptt-server-${{ env.VERSION }}-docker-amd64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+      - uses: docker/login-action@v3
+        if: needs.meta.outputs.release == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build amd64 + arm64 (push :${{ env.VERSION }} and :latest only for a release tag)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: rust/rustptt-server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.meta.outputs.release == 'true' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha,scope=rs-server
+          cache-to: type=gha,mode=max,scope=rs-server
+
+  release:
+    needs: [meta, linux, windows, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums and release notes
+        run: |
+          cd assets
+          sha256sum -- * >SHA256SUMS
+          cat SHA256SUMS
+          ls -l
+          cd ..
+          rust/rustptt-server/deploy/ci/release-notes.sh "$VERSION" >release-notes.md
+          cat release-notes.md
+      - name: Keep the dry-run result
+        if: needs.meta.outputs.release != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run
+          path: |
+            assets/SHA256SUMS
+            release-notes.md
+      - name: Publish GitHub release
+        if: needs.meta.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "RustPTT-Server $VERSION" --notes-file release-notes.md
