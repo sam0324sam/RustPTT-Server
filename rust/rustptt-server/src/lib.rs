@@ -13,11 +13,13 @@ pub mod denoise;
 pub mod net;
 pub mod ota;
 pub mod proto;
+pub mod sdnotify;
 pub mod server;
 pub mod state;
 pub mod tls;
 pub mod varint;
 pub mod voice;
+pub mod watchdog;
 
 pub use config::Config;
 pub use net::{start, RunningServer};

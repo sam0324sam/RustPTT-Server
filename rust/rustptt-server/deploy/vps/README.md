@@ -11,7 +11,8 @@ under systemd.
 | Static musl binary, DPDFNet denoise built in, no runtime libraries | `/usr/local/bin/rustptt-server` |
 | Settings: port, server password, denoise options | `/etc/rustptt-server/rustptt-server.env` (0600 root) |
 | State: TLS certificate, SuperUser hash, channels | `/var/lib/rustptt-server/rustptt-server.json` (0600 rustptt) |
-| Service: user `rustptt`, hardened, restarts on failure | `rustptt-server.service` |
+| Service: user `rustptt`, hardened, restarts on failure (`Restart=always`, `RestartSec=2`) | `rustptt-server.service` |
+| Crash and hang recovery: `Type=notify`, `NotifyAccess=main`, `WatchdogSec=30`, `TimeoutStartSec=30`, `TimeoutAbortSec=10`; the binary aborts on panic (`panic=abort` in the `listening` line) | `rustptt-server.service` |
 | Firewall: own nftables table `inet rustptt`, drops inbound except ssh and the server port; outbound untouched | `rustptt-firewall.service` |
 | Swap file, only if the machine has none; `vm.swappiness=10` | 1 GB by default |
 | journald limit | 200 MB |
@@ -235,4 +236,5 @@ then an upgrade. It then checks the result. It also runs the data disk steps on 
 device: format once, never format again, voice without the disk, takeover when it is mounted
 again. The first install uses `--ota-key`, and the OTA part pushes an APK over ssh as CI does,
 checks that the server offers it (also when the new APK has the same length), and that the account
-can run nothing else. With `--keep` the container stays up, and clients can connect to this PC on port 64748.
+can run nothing else. The watchdog part leaves the server idle for 40 s (it must not be
+restarted), then freezes it with SIGSTOP (systemd must restart it within 60 s). With `--keep` the container stays up, and clients can connect to this PC on port 64748.

@@ -5,7 +5,8 @@
 # scenario: a loop device stands in for the separate location disk (formatted once, never
 # again; voice keeps working without it; the server takes it over once it is mounted again).
 # The first install also sets up the OTA push account (--ota-key): the scenario pushes an APK
-# over ssh the way CI does and checks the server offers it.
+# over ssh the way CI does and checks the server offers it. The watchdog scenario leaves the
+# server idle past WatchdogSec (no restart), then freezes it with SIGSTOP (restarted).
 #
 #   run-vps-sim.sh [--keep] [deploy.sh options...]
 #     --keep  leave the container running afterwards (RustPTT on this PC's port 64748)
@@ -111,6 +112,8 @@ echo "### checks"
 run_checks pw_warn="$pw_warn" <<'EOF'
 check "service active"              "systemctl is-active --quiet rustptt-server"
 check "service enabled at boot"     "systemctl is-enabled --quiet rustptt-server"
+check "unit is Type=notify with 30 s watchdog" "[ \$(systemctl show -p Type --value rustptt-server) = notify ] && [ \$(systemctl show -p WatchdogUSec --value rustptt-server) = 30s ]"
+check "release binary aborts on panic" "journalctl -u rustptt-server -o cat | grep listening | tail -n1 | grep -q 'panic=abort'"
 check "firewall table loaded"       "nft list table inet rustptt"
 check "runs as rustptt, not root"   "[ \$(ps -o user= -C rustptt-server) = rustptt ]"
 check "env file is 0600 root"       "[ \$(stat -c %a:%U /etc/rustptt-server/rustptt-server.env) = 600:root ]"
@@ -163,6 +166,31 @@ echo "### ota: re-running install with the key adds nothing"
 "$deploy" "$@" --ota-key "$key_dir/ota.pub" "$host" || echo "info deploy failed"
 run_checks <<'EOF'
 check "ota key not duplicated"      "[ \$(grep -c . /home/rustptt-ota/.ssh/authorized_keys) -eq 1 ] && [ -f /var/lib/rustptt-ota/latest.apk ] && systemctl is-active --quiet rustptt-server"
+EOF
+
+echo "### watchdog"
+# An idle server keeps feeding the watchdog: no restart across more than one WatchdogSec.
+n0=$(remote "systemctl show -p NRestarts --value rustptt-server") || n0=x
+pid0=$(remote "systemctl show -p MainPID --value rustptt-server") || pid0=x
+sleep 40
+run_checks n0="$n0" pid0="$pid0" <<'EOF'
+check "no watchdog restart while idle" "systemctl is-active --quiet rustptt-server && [ \$(systemctl show -p NRestarts --value rustptt-server) = \$n0 ] && [ \$(systemctl show -p MainPID --value rustptt-server) = \$pid0 ]"
+EOF
+# A hung server (SIGSTOP) stops pinging: systemd must abort and restart it. The last ping was at
+# most 10 s before the stop, so: <= 30 s watchdog + <= 10 s TimeoutAbortSec + 2 s RestartSec.
+c=$(cursor)
+remote 'kill -STOP "$(systemctl show -p MainPID --value rustptt-server)"' || true
+run_checks n0="$n0" c="$c" <<'EOF'
+restarted() {
+  for _ in $(seq 1 60); do
+    if [ "$(systemctl show -p NRestarts --value rustptt-server)" -gt "$n0" ] \
+      && systemctl is-active --quiet rustptt-server; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+check "hung server is restarted by the watchdog" "restarted && udp_ping"
+check "watchdog timeout in the journal" "journalctl -u rustptt-server --after-cursor \"\$c\" | grep -qi watchdog"
 EOF
 
 echo "### data disk: format a new disk"

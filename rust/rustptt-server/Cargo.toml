@@ -60,3 +60,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = "symbols"
+# A panic anywhere ends the process; systemd restarts it in 2 s (Restart=always). Unwinding would
+# leave a half-dead server: a dead task, a poisoned lock, or a denoise worker gone silent.
+panic = "abort"

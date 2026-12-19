@@ -204,6 +204,13 @@ status: users=2 udp=1 tcp=1 voice_dropped=0 resyncs=0 path_switches=2 denoise_pr
 
 單一連線的語音路徑切換與加密重新同步各自每 60 秒最多記一行（附被省略的次數），斷線的那行 log 會帶上該連線的 `voice_dropped`、`resyncs`、`path_switches` 總數。
 
+當機與卡死會自動恢復：
+
+* 發行版執行檔遇到 panic 會直接結束行程（啟動時的 `listening` 那行會印 `panic=abort`），systemd 在 2 秒內重新啟動它。
+* 伺服器以 `Type=notify` 啟動，並餵 systemd 看門狗（`WatchdogSec=30`）：每 10 秒確認 world 鎖能在 2 秒內取得、UDP 迴圈仍在運轉，兩者都正常才送出 ping。30 秒沒有 ping 就視為卡死，systemd 先送 SIGABRT（10 秒後 SIGKILL）再重新啟動。沒人說話的閒置伺服器照樣會送 ping，不會被重啟。
+* 取捨：降噪工作執行緒 panic 時，以前只有走那條執行緒的人會沒聲音，現在整台伺服器重新啟動，所有人約斷音 2 秒後自動重連。
+* `journalctl -u rustptt-server | grep -i watchdog` 可看到看門狗逾時與「withholding the systemd ping」警告。
+
 從開發機打包並部署到 VPS（`package.sh`、`deploy.sh`）、資料碟、NAS 測試 VM 等細節見
 [`rust/rustptt-server/deploy/vps/README.md`](rust/rustptt-server/deploy/vps/README.md)。
 

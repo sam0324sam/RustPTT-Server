@@ -516,7 +516,9 @@ if [ "$firewall" -eq 1 ]; then
   systemctl restart rustptt-firewall.service
 fi
 systemctl enable -q rustptt-server.service
-systemctl restart rustptt-server.service
+# Type=notify: this waits for READY=1 and fails when the server cannot start; the ping wait
+# below then reports it together with the journal.
+systemctl restart rustptt-server.service || true
 
 step "waiting for the server to answer pings on udp/$port"
 ok=0

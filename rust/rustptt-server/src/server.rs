@@ -41,6 +41,8 @@ pub(crate) const SU_VERIFY_PERMITS: usize = 1;
 pub const LOG_GATE_EVERY: Duration = Duration::from_secs(60);
 /// How often the server logs its `status:` lines (a multiple of the one-second sweep tick).
 pub const STATUS_INTERVAL: Duration = Duration::from_secs(300);
+/// How long shutdown waits for queued state writes (see `net::SHUTDOWN_WAIT`).
+pub const STATE_FLUSH_WAIT: Duration = Duration::from_secs(5);
 /// At most one location `UPDATE` per member per this interval; more are merged and sent later.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 /// Each `SNAPSHOT` batch encodes to at most this many bytes.
@@ -623,6 +625,8 @@ pub struct Server {
     su_verify: Arc<Semaphore>,
     /// Totals behind the `status:` deltas. Taken while holding world (never the other way round).
     status: Mutex<StatusTotals>,
+    /// Bumped by the UDP loop every 5 s; the watchdog treats a stalled count as a hung loop.
+    pub udp_beat: AtomicU64,
     /// Set once at startup when server-side denoising is built in, enabled and its model loaded.
     #[cfg(feature = "denoise")]
     pub(crate) denoise: Option<crate::denoise::DenoisePool>,
@@ -672,6 +676,7 @@ impl Server {
             auth_throttle: Mutex::new(auth_throttle),
             su_verify: Arc::new(Semaphore::new(SU_VERIFY_PERMITS)),
             status: Mutex::new(StatusTotals::default()),
+            udp_beat: AtomicU64::new(0),
             #[cfg(feature = "denoise")]
             denoise: None,
         })
@@ -721,15 +726,16 @@ impl Server {
         });
     }
 
-    /// Waits (up to 5 s) for queued state writes to finish; called at shutdown.
+    /// Waits (up to [`STATE_FLUSH_WAIT`]) for queued state writes to finish; called at shutdown.
     pub async fn flush_state(&self) {
-        for _ in 0..1000 {
-            if self.state_writes.load(Ordering::Acquire) == 0 {
+        let deadline = tokio::time::Instant::now() + STATE_FLUSH_WAIT;
+        while self.state_writes.load(Ordering::Acquire) != 0 {
+            if tokio::time::Instant::now() >= deadline {
+                warn!("state write still pending at shutdown");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        warn!("state write still pending at shutdown");
     }
 
     /// Registers a new TLS connection; returns its client handle. `preauth` is the connection's

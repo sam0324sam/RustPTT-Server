@@ -7,7 +7,15 @@ After=network-online.target rustptt-firewall.service
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# The server says READY=1 once it listens, then pings the watchdog every 10 s while its world
+# lock and UDP loop are alive. No ping for 30 s: systemd aborts it (SIGABRT, SIGKILL after 10 s)
+# and Restart=always brings it back. A panic aborts the process too (panic = "abort").
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+TimeoutStartSec=30
+TimeoutAbortSec=10
+# TimeoutStopSec stays at systemd's default (90 s); a clean stop takes at most ~10 s.
 User=rustptt
 Group=rustptt
 EnvironmentFile=/etc/rustptt-server/rustptt-server.env

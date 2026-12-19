@@ -1,3 +1,4 @@
+use rustptt_server::{net, sdnotify, watchdog};
 use tracing_subscriber::EnvFilter;
 
 // tract allocates on every DPDFNet hop. musl's malloc halves denoise throughput in the
@@ -22,12 +23,32 @@ async fn main() -> anyhow::Result<()> {
     }
     let running = rustptt_server::start(cfg).await?;
 
+    // Under systemd (Type=notify): ready now, and a watchdog fed only while the server is healthy.
+    notify("READY=1");
+    if let Some(every) = sdnotify::watchdog_interval() {
+        tracing::info!(every_ms = every.as_millis() as u64, "systemd watchdog on");
+        // Takes the server's own shutdown token: once that fires it pings unconditionally until
+        // this process exits, so a clean stop is never mistaken for a hang.
+        tokio::spawn(watchdog::run(running.server.clone(), every, running.shutdown.clone()));
+    }
+
     shutdown_signal().await;
     tracing::info!("shutting down");
+    notify("STOPPING=1");
     running.shutdown.cancel();
-    // The server task flushes latest.json (waiting up to 3 s) before it ends.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), running.join).await;
+    // The server task flushes latest.json, then queued state writes, before it ends; SHUTDOWN_WAIT
+    // covers both.
+    if tokio::time::timeout(net::SHUTDOWN_WAIT, running.join).await.is_err() {
+        tracing::warn!("shutdown did not finish within {} s; exiting anyway", net::SHUTDOWN_WAIT.as_secs());
+    }
     Ok(())
+}
+
+/// Tells systemd `state`; failures are logged, never fatal.
+fn notify(state: &str) {
+    if let Err(e) = sdnotify::notify(state) {
+        tracing::warn!("sd_notify {state} failed: {e}");
+    }
 }
 
 async fn shutdown_signal() {

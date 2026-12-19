@@ -4,7 +4,9 @@ use crate::config::Config;
 use crate::guard::{ip_key, LogGate, PreAuthGuard};
 use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
-use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE, STATUS_INTERVAL, VOICE_MAX_AGE};
+use crate::server::{
+    Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE, STATE_FLUSH_WAIT, STATUS_INTERVAL, VOICE_MAX_AGE,
+};
 use crate::state::Store;
 use crate::tls;
 use std::net::SocketAddr;
@@ -17,6 +19,20 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+
+/// `"abort"` in release builds (Cargo.toml `panic = "abort"`): a panic anywhere ends the process
+/// and systemd restarts it, instead of leaving a half-dead server. Logged at startup.
+pub const PANIC_STRATEGY: &str = if cfg!(panic = "abort") { "abort" } else { "unwind" };
+
+/// How often the UDP loop bumps `Server::udp_beat` for the watchdog.
+pub const UDP_BEAT_EVERY: Duration = Duration::from_secs(5);
+/// How long shutdown waits for latest.json to be written.
+pub const LOC_FLUSH_WAIT: Duration = Duration::from_secs(3);
+/// How long `main` waits for the server task after cancelling it: the location flush, then the
+/// state flush, plus slack. Well inside systemd's default `TimeoutStopSec` (90 s; the unit does
+/// not set it).
+pub const SHUTDOWN_WAIT: Duration =
+    LOC_FLUSH_WAIT.saturating_add(STATE_FLUSH_WAIT).saturating_add(Duration::from_secs(2));
 
 pub struct RunningServer {
     pub addr: SocketAddr,
@@ -77,6 +93,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
         %addr,
         timeout_s = server.cfg.timeout.as_secs(),
         channels = server.world.lock().unwrap().channels.len(),
+        panic = %PANIC_STRATEGY,
         "RustPTT-Server {} listening",
         env!("CARGO_PKG_VERSION")
     );
@@ -124,7 +141,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
             // Write latest.json before `join` completes; the wait blocks, so keep it off the
             // async workers.
             let srv = server.clone();
-            let flushed = tokio::task::spawn_blocking(move || srv.loc_writer.flush_blocking(Duration::from_secs(3))).await;
+            let flushed = tokio::task::spawn_blocking(move || srv.loc_writer.flush_blocking(LOC_FLUSH_WAIT)).await;
             if !matches!(flushed, Ok(true)) && server.loc_writer.is_disk_mode() {
                 warn!("locations: latest.json not written at shutdown");
             }
@@ -136,9 +153,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
 
 async fn udp_loop(server: Arc<Server>, udp: Arc<UdpSocket>, shutdown: CancellationToken) {
     let mut buf = vec![0u8; 2048];
+    // First tick fires at once. A loop stuck in `handle_udp` stops beating; the watchdog sees it.
+    let mut beat = tokio::time::interval(UDP_BEAT_EVERY);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
+            _ = beat.tick() => {
+                server.udp_beat.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             r = udp.recv_from(&mut buf) => match r {
                 Ok((n, from)) => server.handle_udp(&buf[..n], from),
                 // ICMP port-unreachable surfaces as ConnectionReset on some platforms.
@@ -315,6 +338,20 @@ mod tests {
     use super::*;
     use crate::server::Client;
     use bytes::Bytes;
+
+    #[test]
+    fn shutdown_wait_covers_both_flushes_and_fits_the_stop_timeout() {
+        // main waits this long for the server task, which flushes locations, then state.
+        assert!(SHUTDOWN_WAIT >= LOC_FLUSH_WAIT + STATE_FLUSH_WAIT + Duration::from_secs(1));
+        // The unit leaves TimeoutStopSec at systemd's default of 90 s.
+        assert!(SHUTDOWN_WAIT < Duration::from_secs(90));
+    }
+
+    #[test]
+    fn panic_strategy_names_the_build() {
+        // cargo always builds tests with unwind; the release binary aborts (checked by the VPS sim).
+        assert_eq!(PANIC_STRATEGY, "unwind");
+    }
 
     #[tokio::test]
     async fn writer_is_aborted_after_grace_when_peer_stops_reading() {

@@ -596,3 +596,78 @@ async fn status_line_keeps_the_drops_of_a_user_who_left() {
     assert_eq!(lines.len(), 1, "Bob is gone, so no per-user drop line: {lines:?}");
     srv.shutdown.cancel();
 }
+
+#[tokio::test]
+async fn watchdog_check_passes_on_an_idle_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (healthy, beat) = rustptt_server::watchdog::check_once(&srv.server, 0).await;
+    assert!(healthy, "an idle server is healthy");
+    assert!(beat >= 1, "the UDP loop beats at once: {beat}");
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn watchdog_check_fails_when_udp_loop_has_not_beaten() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let beat = srv.server.udp_beat.load(std::sync::atomic::Ordering::Relaxed);
+    let (healthy, now) = rustptt_server::watchdog::check_once(&srv.server, beat).await;
+    assert!(!healthy, "no beat since the last check");
+    assert_eq!(now, beat);
+    srv.shutdown.cancel();
+}
+
+// Multi-threaded: the sweep loop blocks a worker on the held world lock, like a real hang would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watchdog_check_fails_while_world_lock_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let world = srv.server.world.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _w = world.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+    });
+    locked_rx.recv().unwrap();
+    let t0 = std::time::Instant::now();
+    let (healthy, _) = rustptt_server::watchdog::check_once(&srv.server, 0).await;
+    assert!(!healthy, "world lock held past the budget");
+    assert!(t0.elapsed() < Duration::from_secs(3), "check took {:?}", t0.elapsed());
+    tokio::task::spawn_blocking(move || holder.join().unwrap()).await.unwrap();
+    let (healthy, _) = rustptt_server::watchdog::check_once(&srv.server, 0).await;
+    assert!(healthy, "healthy again once the lock is free");
+    srv.shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watchdog_pings_only_when_healthy_and_keeps_pinging_through_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let pings = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let count = |p: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| p.lock().unwrap().len();
+    let task = tokio::spawn(rustptt_server::watchdog::run_with(
+        srv.server.clone(),
+        Duration::from_millis(100),
+        srv.shutdown.clone(),
+        {
+            let pings = pings.clone();
+            move |state: &str| pings.lock().unwrap().push(state.to_owned())
+        },
+    ));
+    // First check (after one interval) sees the UDP loop's first beat; the next ones see no new
+    // beat (it comes every 5 s), so they withhold the ping.
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    assert_eq!(count(&pings), 1, "one healthy check, then no new UDP beat: {:?}", pings.lock().unwrap());
+    // Shutting down: the UDP loop stops beating, but the stop is clean and bounded, so keep pinging.
+    srv.shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let n = count(&pings);
+    assert!(n >= 4, "pings continue during shutdown: {n}");
+    assert!(pings.lock().unwrap().iter().all(|s| s == "WATCHDOG=1"));
+    task.abort();
+}
