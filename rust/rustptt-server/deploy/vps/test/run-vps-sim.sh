@@ -101,7 +101,7 @@ run_checks() {
 }
 
 echo "### fresh install"
-"$deploy" "$@" --ota-key "$key_dir/ota.pub" "$host"
+"$deploy" "$@" --ota-key "$key_dir/ota.pub" "$host" | tee "$key_dir/install1.log"
 echo "### upgrade (same bundle again)"
 "$deploy" "$@" "$host"
 
@@ -120,6 +120,7 @@ check "ota dir and env"             "[ \$(stat -c %a:%U /var/lib/rustptt-ota) = 
 check "firewall allows ssh on 22"   "nft list chain inet rustptt input | grep -E 'tcp dport .*22.*accept'"
 check "ssh new-connection limit"      "nft list chain inet rustptt input | grep -q 'limit rate over 10/minute burst 20 packets'"
 check "RustPTT new-connection limit"  "nft list chain inet rustptt input | grep -q 'limit rate over 30/minute burst 60 packets'"
+check "sshd key-only drop-in"   "test -f /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication no' && sshd -T | grep -qx 'kbdinteractiveauthentication no' && sshd -T | grep -Eqx 'permitrootlogin (prohibit-password|without-password)'"
 echo "info server RSS: $(ps -o rss= -C rustptt-server | awk '{printf "%.0f MiB", $1/1024}')"
 echo "info memory: $(free -m | awk '/^Mem:/ {print $3 " MiB used of " $2}')"
 echo "info journal: $(journalctl -u rustptt-server -o cat | grep -E 'listening' | tail -n1)"
@@ -207,6 +208,42 @@ run_checks c="$c" mnt="$mnt" <<'EOF'
 check "disk taken over within 35 s" "log_since \"\$c\" \"locations: disk mode.*\$mnt\" 35"
 check "sentinel survived"           "[ -f \$mnt/sentinel ]"
 check "ota setup kept without --ota-key" "[ \$(grep -c '^restrict,command=' /home/rustptt-ota/.ssh/authorized_keys) -eq 1 ] && grep -q '^RUSTPTT_OTA_DIR=' /etc/rustptt-server/rustptt-server.env"
+EOF
+
+echo "### ssh hardening: install output names the key, skipped without keys, opt-out removes"
+fp=$(ssh-keygen -lf "$key_dir/id.pub" | awk '{print $2}')
+fp_ok=0; grep -qF -- "$fp" "$key_dir/install1.log" && fp_ok=1
+# An ssh session opened now must survive every install run below (sshd is reloaded, not restarted).
+ssh "${ssh_opts[@]}" "$host" 'sleep 100; echo alive' >"$key_dir/alive2" 2>/dev/null &
+alive2_pid=$!
+sleep 2
+# Runs install.sh from the newest bundle directory inside the container (docker exec, so it
+# works whatever the ssh settings are) and stores the output in /tmp/ssh-install.log.
+reinstall() { remote_docker "cd \$(ls -dt /root/rustptt-server-vps-*/ | head -n1) && ./install.sh $* >/tmp/ssh-install.log 2>&1"; }
+remote_docker "mv /root/.ssh/authorized_keys /root/authorized_keys.aside && rm -f /etc/ssh/sshd_config.d/10-rustptt.conf" || true
+reinstall --server-password ci-test || echo "info reinstall (no keys) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "no drop-in without keys"     "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q WARNING /tmp/ssh-install.log && grep -q -- --no-ssh-hardening /tmp/ssh-install.log"
+EOF
+remote_docker "mv /root/authorized_keys.aside /root/.ssh/authorized_keys" || true
+reinstall --server-password ci-test || echo "info reinstall (keys) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "drop-in back with keys"      "test -f /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication no' && grep -q 'can still log in' /tmp/ssh-install.log"
+EOF
+reinstall --server-password ci-test --no-ssh-hardening || echo "info reinstall (opt-out) failed"
+ssh_works=0; remote true && ssh_works=1
+run_via=remote_docker run_checks fp_ok="$fp_ok" ssh_works="$ssh_works" <<'EOF'
+check "opt-out removes the drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication yes'"
+check "ssh still works with key auth" "[ \$ssh_works -eq 1 ]"
+check "install output lists the root key fingerprint" "[ \$fp_ok -eq 1 ]"
+EOF
+# Put the hardening back so the scenarios after this one run on the default configuration.
+reinstall --server-password ci-test || echo "info reinstall failed"
+wait "$alive2_pid" || true
+alive2=$(cat "$key_dir/alive2")
+run_via=remote_docker run_checks alive2="$alive2" <<'EOF'
+check "established ssh survives the sshd reloads" "[ \"\$alive2\" = alive ]"
+check "drop-in installed again"     "test -f /etc/ssh/sshd_config.d/10-rustptt.conf"
 EOF
 
 echo "### firewall: ssh flood"

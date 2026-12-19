@@ -22,6 +22,10 @@
 #                           /var/lib/rustptt-ota, which the server offers to the radios. FILE
 #                           holds the CI public key(s), one per line; keys are added, never
 #                           duplicated. Needs jq (installed if missing).
+#   --no-ssh-hardening      don't add the key-only sshd drop-in (and remove it if an earlier
+#                           run installed it). Without this option, password logins over ssh
+#                           are turned off, but only when root (or the sudo user) already has
+#                           a key in authorized_keys.
 #
 # Re-running is an upgrade: the binary and unit files are replaced and the service restarted.
 # The env file, state, swap, data disk and OTA setup are kept unless an option above changes them.
@@ -51,6 +55,7 @@ firewall=1
 data_disk=""
 format_new_disk=0
 ota_key=""
+ssh_hardening=1
 
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
@@ -65,7 +70,8 @@ while [ $# -gt 0 ]; do
     --data-disk) data_disk=${2:?}; shift 2 ;;
     --format-new-disk) format_new_disk=1; shift ;;
     --ota-key) ota_key=${2:?}; shift 2 ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-ssh-hardening) ssh_hardening=0; shift ;;
+    -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
@@ -406,6 +412,71 @@ EOF
   fi
   mv -f "$ETC/firewall.nft.new" "$ETC/firewall.nft"
   install -m 0644 "$here/rustptt-firewall.service" "$UNIT_DIR/rustptt-firewall.service"
+fi
+
+# --- Key-only sshd. Never locks the admin out: only when a key is already authorized, validated
+# with sshd -t first, and applied with a reload (existing sessions are kept).
+SSHD_DROPIN=/etc/ssh/sshd_config.d/10-rustptt.conf
+reload_sshd() { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; }
+key_files() {  # authorized_keys files that hold at least one real key
+  local f home
+  local files=(/root/.ssh/authorized_keys)
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    home=$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)
+    [ -z "$home" ] || files+=("$home/.ssh/authorized_keys")
+  fi
+  for f in "${files[@]}"; do
+    if [ -f "$f" ] && grep -qvE '^[[:space:]]*(#|$)' "$f"; then echo "$f"; fi
+  done
+}
+if [ "$ssh_hardening" -eq 0 ]; then
+  if [ -e "$SSHD_DROPIN" ]; then
+    step "ssh hardening: removing $SSHD_DROPIN"
+    rm -f "$SSHD_DROPIN"
+    reload_sshd || echo "WARNING: could not reload sshd; the change applies at its next start." >&2
+  fi
+elif ! command -v sshd >/dev/null; then
+  echo "WARNING: sshd not found; skipping the key-only ssh drop-in." >&2
+else
+  step "ssh hardening: key-only logins"
+  ak_files=$(key_files)
+  if [ -z "$ak_files" ]; then
+    echo "WARNING: no ssh key is authorized for root, so password logins stay ON." >&2
+    echo "WARNING: put your public key in /root/.ssh/authorized_keys and re-run install.sh to turn them off," >&2
+    echo "WARNING: or pass --no-ssh-hardening to keep password logins on and silence this." >&2
+  elif ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+    echo "WARNING: /etc/ssh/sshd_config does not include sshd_config.d/*.conf; skipping the key-only drop-in." >&2
+  else
+    install -d -m 0755 /etc/ssh/sshd_config.d
+    ssh_bak=""
+    if [ -e "$SSHD_DROPIN" ]; then ssh_bak=$(mktemp); cp -p "$SSHD_DROPIN" "$ssh_bak"; fi
+    cat >"$SSHD_DROPIN" <<'EOF'
+# Installed by RustPTT install.sh (remove this file or re-run with --no-ssh-hardening to undo)
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+EOF
+    chmod 0644 "$SSHD_DROPIN"
+    if sshd -t 2>/dev/null; then
+      echo "ssh password logins will be turned off. These keys can still log in:"
+      while IFS= read -r f; do
+        echo "  $f"
+        ssh-keygen -lf "$f" 2>/dev/null | sed 's/^/    /' || true
+      done <<<"$ak_files"
+      echo "  (to keep password logins, re-run with --no-ssh-hardening)"
+      reload_sshd || echo "WARNING: could not reload sshd; the change applies at its next start." >&2
+      # Another file may win over ours (the first value found is used).
+      eff=$(sshd -T 2>/dev/null || true)
+      if ! grep -qx 'passwordauthentication no' <<<"$eff" || ! grep -qx 'kbdinteractiveauthentication no' <<<"$eff"; then
+        echo "WARNING: password logins are still enabled by another sshd setting:" >&2
+        grep -lEi '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication)' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | grep -v "^$SSHD_DROPIN\$" | sed 's/^/WARNING:   /' >&2 || true
+      fi
+    else
+      echo "WARNING: sshd -t rejected the key-only drop-in; keeping the old ssh configuration." >&2
+      if [ -n "$ssh_bak" ]; then cp -p "$ssh_bak" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
+    fi
+    [ -z "$ssh_bak" ] || rm -f "$ssh_bak"
+  fi
 fi
 
 # --- Data disk. Order: stop the service, format (only a disk found blank above), mount, then
