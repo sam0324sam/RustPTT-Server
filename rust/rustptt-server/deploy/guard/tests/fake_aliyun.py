@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Fake `aliyun` CLI for tests: `fake_aliyun.py <product> <Action> --Param value ...`.
+
+State: JSON file at $FAKE_ALIYUN_STATE.
+Faults: $FAKE_ALIYUN_FAULTS = {"errors": {"<Action>": "<ErrorCode>"}, "no_stock": ["<InstanceType>", ...]}
+
+Actions (extend here; add a handler to ACTIONS):
+  ECS : DescribeInstances CreateInstance StartInstance DeleteInstance
+        CreateDisk DescribeDisks AttachDisk DetachDisk ModifyDiskAttribute
+        DescribeImages ImportKeyPair DescribeKeyPairs
+        CreateSecurityGroup DescribeSecurityGroups AuthorizeSecurityGroup TagResources
+  VPC : CreateVpc DescribeVpcs CreateVSwitch DescribeVSwitches
+        AllocateEipAddress DescribeEipAddresses AssociateEipAddress UnassociateEipAddress
+Resources live in state[kind] = {id: {...}}; each has "Tags" {key: value}.
+"""
+import json
+import os
+import sys
+
+# kind -> (id prefix, id field, describe outer key, inner key, id filter param)
+KINDS = {
+    "instance": ("i", "InstanceId", "Instances", "Instance", "InstanceIds"),
+    "disk": ("d", "DiskId", "Disks", "Disk", "DiskIds"),
+    "eip": ("eip", "AllocationId", "EipAddresses", "EipAddress", "AllocationId"),
+    "vpc": ("vpc", "VpcId", "Vpcs", "Vpc", "VpcId"),
+    "vswitch": ("vsw", "VSwitchId", "VSwitches", "VSwitch", "VSwitchId"),
+    "sg": ("sg", "SecurityGroupId", "SecurityGroups", "SecurityGroup", "SecurityGroupIds"),
+    "keypair": ("kp", "KeyPairName", "KeyPairs", "KeyPair", "KeyPairName"),
+}
+
+
+class Fail(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def tags(p):
+    return {p[k]: p.get(k.replace("Key", "Value"), "") for k in p if k.startswith("Tag.") and k.endswith(".Key")}
+
+
+def create(st, kind, p, **fields):
+    prefix, idf, *_ = KINDS[kind]
+    st["n"] += 1
+    rid = p.get("KeyPairName") if kind == "keypair" else f"{prefix}-{st['n']}"
+    res = {idf: rid, "Tags": tags(p), **fields}
+    st[kind][rid] = res
+    return res
+
+
+def get(st, kind, rid):
+    if rid not in st[kind]:
+        raise Fail(f"Invalid{KINDS[kind][1]}.NotFound")
+    return st[kind][rid]
+
+
+def describe(kind):
+    _, idf, outer, inner, idp = KINDS[kind]
+
+    def h(st, p):
+        want = p.get(idp)
+        if want and want.startswith("["):
+            want = json.loads(want)
+        elif want:
+            want = [want]
+        t = tags(p)
+        items = [r for r in st[kind].values()
+                 if (not want or r[idf] in want) and all(r["Tags"].get(k) == v for k, v in t.items())]
+        return {outer: {inner: items}}
+    return h
+
+
+def create_instance(st, p):
+    if p.get("InstanceType") in st["faults"].get("no_stock", []):
+        raise Fail("OperationDenied.NoStock")
+    r = create(st, "instance", p, Status="Stopped", InstanceType=p.get("InstanceType"),
+               SpotStrategy=p.get("SpotStrategy", "NoSpot"))
+    return {"InstanceId": r["InstanceId"]}
+
+
+def start_instance(st, p):
+    get(st, "instance", p["InstanceId"])["Status"] = "Running"
+    return {}
+
+
+def delete_instance(st, p):
+    get(st, "instance", p["InstanceId"])
+    del st["instance"][p["InstanceId"]]
+    for d in st["disk"].values():
+        if d.get("InstanceId") == p["InstanceId"]:
+            d.update(Status="Available", InstanceId="")
+    for e in st["eip"].values():
+        if e.get("InstanceId") == p["InstanceId"]:
+            e.update(Status="Available", InstanceId="")
+    return {}
+
+
+def attach_disk(st, p):
+    d = get(st, "disk", p["DiskId"])
+    get(st, "instance", p["InstanceId"])
+    d.update(Status="In_use", InstanceId=p["InstanceId"], DeleteWithInstance=p.get("DeleteWithInstance", "true") == "true")
+    return {}
+
+
+def detach_disk(st, p):
+    get(st, "disk", p["DiskId"]).update(Status="Available", InstanceId="")
+    return {}
+
+
+def modify_disk(st, p):
+    get(st, "disk", p["DiskId"])["DeleteWithInstance"] = p.get("DeleteWithInstance") == "true"
+    return {}
+
+
+def allocate_eip(st, p):
+    r = create(st, "eip", p, IpAddress=f"203.0.113.{st['n']}", Status="Available", InstanceId="")
+    return {"AllocationId": r["AllocationId"], "EipAddress": r["IpAddress"]}
+
+
+def associate_eip(st, p):
+    get(st, "instance", p["InstanceId"])
+    get(st, "eip", p["AllocationId"]).update(Status="InUse", InstanceId=p["InstanceId"])
+    return {}
+
+
+def unassociate_eip(st, p):
+    get(st, "eip", p["AllocationId"]).update(Status="Available", InstanceId="")
+    return {}
+
+
+def authorize_sg(st, p):
+    get(st, "sg", p["SecurityGroupId"]).setdefault("Rules", []).append(
+        {k: p.get(k) for k in ("IpProtocol", "PortRange", "SourceCidrIp")})
+    return {}
+
+
+def tag_resources(st, p):
+    t = tags(p)
+    for k, v in p.items():
+        if k.startswith("ResourceId."):
+            for kind in KINDS:
+                if v in st[kind]:
+                    st[kind][v]["Tags"].update(t)
+    return {}
+
+
+def simple_create(kind, key, **extra):
+    def h(st, p):
+        return {key: create(st, kind, p, **{k: p.get(v) for k, v in extra.items()})[KINDS[kind][1]]}
+    return h
+
+
+ACTIONS = {
+    "DescribeInstances": describe("instance"), "CreateInstance": create_instance,
+    "StartInstance": start_instance, "DeleteInstance": delete_instance,
+    "CreateDisk": lambda st, p: {"DiskId": create(st, "disk", p, Size=p.get("Size"), Status="Available",
+                                                  InstanceId="")["DiskId"]},
+    "DescribeDisks": describe("disk"), "AttachDisk": attach_disk, "DetachDisk": detach_disk,
+    "ModifyDiskAttribute": modify_disk,
+    "AllocateEipAddress": allocate_eip, "DescribeEipAddresses": describe("eip"),
+    "AssociateEipAddress": associate_eip, "UnassociateEipAddress": unassociate_eip,
+    "CreateVpc": simple_create("vpc", "VpcId"), "DescribeVpcs": describe("vpc"),
+    "CreateVSwitch": simple_create("vswitch", "VSwitchId"), "DescribeVSwitches": describe("vswitch"),
+    "CreateSecurityGroup": simple_create("sg", "SecurityGroupId"), "DescribeSecurityGroups": describe("sg"),
+    "AuthorizeSecurityGroup": authorize_sg,
+    "ImportKeyPair": simple_create("keypair", "KeyPairName"), "DescribeKeyPairs": describe("keypair"),
+    "DescribeImages": lambda st, p: {"Images": {"Image": [
+        {"ImageId": "debian_13_x64_fake.vhd", "ImageName": "debian_13_5_x64_20G_alibase.vhd"}]}},
+    "TagResources": tag_resources,
+}
+
+
+def main(argv):
+    action = argv[2]
+    p = {argv[i][2:]: argv[i + 1] for i in range(3, len(argv) - 1, 2)}
+    path = os.environ["FAKE_ALIYUN_STATE"]
+    st = {"n": 0, **{k: {} for k in KINDS}}
+    if os.path.exists(path):
+        st.update(json.load(open(path)))
+    st["faults"] = json.loads(os.environ.get("FAKE_ALIYUN_FAULTS", "{}"))
+    try:
+        code = st["faults"].get("errors", {}).get(action)
+        if code:
+            raise Fail(code)
+        if action not in ACTIONS:
+            raise Fail("InvalidAction.NotFound")
+        out = ACTIONS[action](st, p)
+    except Fail as e:
+        sys.stderr.write(f"ERROR: SDK.ServerError\nErrorCode: {e.code}\nMessage: fake {action}\n")
+        return 1
+    del st["faults"]
+    json.dump(st, open(path, "w"))
+    print(json.dumps({"RequestId": "fake", **out}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

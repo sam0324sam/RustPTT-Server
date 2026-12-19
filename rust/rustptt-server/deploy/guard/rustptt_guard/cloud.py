@@ -1,0 +1,74 @@
+"""Thin wrapper over the `aliyun` CLI. Credentials travel only in the environment."""
+import json
+import re
+import subprocess
+
+
+class CloudError(Exception):
+    def __init__(self, code, message=""):
+        super().__init__(f"{code}: {message}" if message else str(code))
+        self.code = code
+        self.message = message
+
+
+class AuthError(CloudError): pass
+class Throttled(CloudError): pass
+class Transient(CloudError): pass
+class NoStock(CloudError): pass
+class NotFound(CloudError): pass
+
+
+_CODE = re.compile(r'"?(?:ErrorCode|Code)"?\s*[:=]\s*"?([A-Za-z][\w.\-]*)')
+_NOSTOCK = {"Zone.NotOnSale", "InvalidInstanceType.ValueNotSupported", "InvalidResourceType.NotSupported"}
+_SECRET_ENV = ("ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+
+
+def classify(returncode, stdout, stderr):
+    """Return None for success, else the CloudError subclass instance for the failure."""
+    if returncode == 0:
+        try:
+            json.loads(stdout)
+            return None
+        except ValueError:
+            return Transient("NonJson", (stdout or "")[:200])
+    text = f"{stdout}\n{stderr}"
+    m = _CODE.search(text)
+    if not m:
+        return Transient("NoCode", text.strip()[-200:])
+    code, msg = m.group(1), text.strip()[-200:]
+    if code.startswith(("InvalidAccessKeyId", "SignatureDoesNotMatch", "Forbidden", "NoPermission")):
+        return AuthError(code, msg)
+    if code.startswith("Throttling") or code == "ServiceUnavailable":
+        return Throttled(code, msg)
+    if "NoStock" in code or code in _NOSTOCK:
+        return NoStock(code, msg)
+    if code.endswith(".NotFound"):
+        return NotFound(code, msg)
+    return CloudError(code, msg)
+
+
+class Aliyun:
+    def __init__(self, region, env, runner=subprocess.run, binary="aliyun"):
+        self.region, self.env, self.runner, self.binary = region, env, runner, binary
+
+    def _scrub(self, text):
+        for k in _SECRET_ENV:
+            v = self.env.get(k)
+            if v:
+                text = text.replace(v, "***")
+        return text
+
+    def call(self, product, action, **params):
+        argv = [self.binary, product, action, "--RegionId", self.region]
+        for k, v in params.items():
+            argv += [f"--{k}", str(v).lower() if isinstance(v, bool) else str(v)]
+        try:
+            r = self.runner(argv, capture_output=True, text=True, timeout=60, env=self.env)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise Transient(type(e).__name__, f"{product} {action}") from None
+        err = classify(r.returncode, r.stdout, r.stderr)
+        if err:
+            err.message = self._scrub(err.message)
+            err.args = (self._scrub(str(err)),)
+            raise err
+        return json.loads(r.stdout)
