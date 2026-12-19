@@ -115,9 +115,13 @@ def adopt_instance(cloud, cfg, st) -> bool:
     """Use the site's existing instance, if any (found by tag)."""
     inst = _first(cloud, "ecs", "DescribeInstances", "Instances", "Instance", **tag(cfg))
     if inst:
-        st.instance_id, st.instance_type = inst["InstanceId"], inst.get("InstanceType", st.instance_type)
-        st.billing = "spot" if inst.get("SpotStrategy", "NoSpot") != "NoSpot" else "payg"
+        adopt(st, inst)
     return inst is not None
+
+
+def adopt(st, inst) -> None:
+    st.instance_id, st.instance_type = inst["InstanceId"], inst.get("InstanceType", st.instance_type)
+    st.billing = "spot" if inst.get("SpotStrategy", "NoSpot") != "NoSpot" else "payg"
 
 
 def keypair_name(cfg):

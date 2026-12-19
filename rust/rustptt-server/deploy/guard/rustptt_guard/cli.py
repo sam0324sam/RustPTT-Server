@@ -7,8 +7,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, deploy, provision, store
-from .cloud import Aliyun, CloudError
+from . import config, deploy, provision, store, watch
+from .cloud import Aliyun, CloudError, cloud_env
+from .deploy import wait_ping
 from .notify import Notifier
 
 log = logging.getLogger("rustptt_guard")
@@ -31,6 +32,8 @@ def up(cfg, secrets, data_dir, cloud, notifier, *, run=subprocess.run, http_get=
     if not provision.adopt_instance(cloud, cfg, st):
         provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg))
         store.save(data_dir, cfg.name, st)
+        if st.billing == "payg":
+            notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式無庫存，改開按量付費 {st.instance_type}")
     provision.bind_and_start(cloud, st, sleep=sleep)
     bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
     deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep)
@@ -42,28 +45,65 @@ def up(cfg, secrets, data_dir, cloud, notifier, *, run=subprocess.run, http_get=
                   f"{int(time.time() - started)} 秒", dedupe_s=0)
 
 
-def wait_ping(ping, host, port, sleep, tries=30):
-    for _ in range(tries):
-        if ping(host, port):
-            return True
-        sleep(2)
-    return False
+def redeploy(cfg, secrets, data_dir, *, run=subprocess.run, http_get=deploy.http_get, ping=deploy.udp_ping,
+             sleep=time.sleep):
+    """Install the configured version over the running server. The state stays as it is (no seed import)."""
+    st = store.load(data_dir, cfg.name)
+    if not st.eip_ip:
+        raise SystemExit(f"{cfg.name}: no server yet, run up first")
+    if not secrets.server_password:
+        raise config.ConfigError("RUSTPTT_SERVER_PASSWORD is not set")
+    provision.write_known_hosts(provision.ensure_keys(data_dir, cfg.name), st.eip_ip)
+    bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, Path(data_dir) / cfg.name / "bundles", http_get=http_get)
+    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=False, run=run, sleep=sleep)
+    if not wait_ping(ping, st.eip_ip, cfg.port, sleep):
+        raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
+
+
+def status_line(cloud, cfg, st, data_dir) -> str:
+    try:
+        items = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg)).get("Instances", {}).get("Instance", [])
+        inst = items[0]["Status"] if items else "none"
+    except CloudError as e:
+        inst = f"unknown({type(e).__name__})"
+    paused = "paused" if store.is_paused(data_dir, cfg.name) else "active"
+    return (f"{cfg.name}: {paused} instance={inst} eip={st.eip_ip or '-'} type={st.instance_type or '-'} "
+            f"billing={st.billing or '-'} version={cfg.server_version}")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="rustptt_guard")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("up", help="build the VPS and install the server").add_argument("site")
+    for cmd, h in (("up", "build the VPS and install the server"), ("pause", "stop the watch loop acting on a site"),
+                   ("resume", "let the watch loop act on a site again"),
+                   ("redeploy", "install the configured server version over the running one")):
+        sub.add_parser(cmd, help=h).add_argument("site")
+    sub.add_parser("watch", help="check every site every 60 seconds and rebuild what is missing")
+    sub.add_parser("status", help="one line per site")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     config_dir = os.environ.get("GUARD_CONFIG_DIR", "/config/sites")
     data_dir = os.environ.get("GUARD_DATA_DIR", "/data")
     try:
-        cfg = config.load_site(config_dir, a.site)
+        if a.cmd in ("pause", "resume"):
+            config.load_site(config_dir, a.site)  # refuse a typo
+            store.set_paused(data_dir, a.site, a.cmd == "pause")
+            print(f"{a.site}: {'paused' if a.cmd == 'pause' else 'resumed'}")
+            return
         secrets = config.load_secrets(os.environ)
-        # the aliyun CLI only needs its own credentials, not the server password or the Telegram token
-        env = {k: v for k, v in os.environ.items() if k != "RUSTPTT_SERVER_PASSWORD" and not k.startswith("TELEGRAM_")}
-        cloud = Aliyun(cfg.region, env)
+        if a.cmd == "watch":
+            watch.run(config_dir, data_dir, env=os.environ)
+            return
+        if a.cmd == "status":
+            for conf in sorted(Path(config_dir).glob("*.conf")):
+                cfg = config.load_site(config_dir, conf.stem)
+                print(status_line(Aliyun(cfg.region, cloud_env(os.environ)), cfg, store.load(data_dir, cfg.name), data_dir))
+            return
+        cfg = config.load_site(config_dir, a.site)
+        if a.cmd == "redeploy":
+            redeploy(cfg, secrets, data_dir)
+            return
+        cloud = Aliyun(cfg.region, cloud_env(os.environ))
         notifier = Notifier(secrets.telegram_token, secrets.telegram_chat_id, data_dir)
         up(cfg, secrets, data_dir, cloud, notifier)
     except (config.ConfigError, deploy.DeployError, CloudError, TimeoutError) as e:

@@ -1,0 +1,199 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from subprocess import CompletedProcess
+
+from rustptt_guard import cloud, deploy, notify, provision, store, watch
+from rustptt_guard.config import SiteConfig, Secrets
+from fake_aliyun import make_api
+
+NAME = "rustptt-server-1.0.0-linux-x86_64"
+BUNDLE = b"bundle"
+URL = f"https://dl.example/{NAME}.tar.gz"
+RELEASE = {deploy.release_url("1.0.0"): json.dumps({"assets": [
+    {"name": NAME + ".tar.gz", "digest": "sha256:" + hashlib.sha256(BUNDLE).hexdigest(), "browser_download_url": URL}]}).encode(),
+    URL: BUNDLE}
+
+
+class Runs:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append(" ".join(argv))
+        return CompletedProcess(argv, 0, "", "")
+
+    def installs(self):
+        return [c for c in self.calls if "install.sh" in c]
+
+
+class Raising:
+    """A cloud whose every call fails with `exc`; remembers what was asked."""
+    def __init__(self, exc):
+        self.exc, self.calls = exc, []
+
+    def call(self, product, action, **params):
+        self.calls.append(action)
+        raise self.exc
+
+
+class Hooked:
+    """Wraps a cloud and runs `hook()` after the named action (to flip the pause flag mid-step)."""
+    def __init__(self, inner, action, hook):
+        self.inner, self.action, self.hook = inner, action, hook
+
+    def call(self, product, action, **params):
+        r = self.inner.call(product, action, **params)
+        if action == self.action:
+            self.hook()
+        return r
+
+
+def noop(_):
+    pass
+
+
+class WatchTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.data = self.dir / "data"
+        (self.data / "s1").mkdir(parents=True)
+        (self.data / "s1" / "state-seed.json").write_text("{}")
+        self.cfg = SiteConfig(name="s1", region="cn-x", zone="cn-x-a", server_version="1.0.0",
+                              spot_types=["t1"], payg_types=["p1"])
+        self.st = store.SiteState()
+        self.secrets = Secrets("kid", "ksecret", "pw")
+        self.sent = []
+        self.now = 1000.0
+        self.notifier = notify.Notifier("tok", "chat", self.data, clock=lambda: self.now,
+                                        post=lambda url, d: self.sent.append(d["text"]))
+        self.runs = Runs()
+        self.api = make_api(self.dir)
+
+    def step(self, cl=None):
+        self.now += 60
+        return watch.step(cl or self.api, self.cfg, self.st, self.secrets, self.notifier, self.data,
+                          clock=lambda: self.now, sleep=noop, run=self.runs, http_get=RELEASE.__getitem__,
+                          ping=lambda h, p: True)
+
+    def instances(self):
+        return self.api.state().get("instance", {})
+
+    def set_status(self, status):
+        path = self.dir / "s.json"
+        s = json.loads(path.read_text())
+        for i in s["instance"].values():
+            i["Status"] = status
+        path.write_text(json.dumps(s))
+
+    def steps_until(self, want, limit=6):
+        seen = []
+        for _ in range(limit):
+            seen.append(self.step())
+            if seen[-1] == want:
+                return seen
+        self.fail(f"never reached {want}: {seen}")
+
+    def test_missing_twice_creates(self):
+        self.assertEqual(self.step(), "missing-1")
+        self.assertEqual(len(self.instances()), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.step(), "created")
+        self.assertEqual(len(self.instances()), 1)
+        self.assertEqual(self.st.instance_id, list(self.instances())[0])
+
+    def test_api_errors_never_create(self):
+        for exc in (cloud.AuthError("InvalidAccessKeyId", "x"), cloud.Throttled("Throttling", "x"),
+                    cloud.Transient("NoCode", "x")):
+            cl = Raising(exc)
+            for _ in range(10):
+                self.assertEqual(self.step(cl), "api-error")
+            self.assertEqual(set(cl.calls), {"DescribeInstances"})
+        self.assertEqual(self.st.missing_streak, 0)
+        self.assertEqual(len(self.instances()), 0)
+        self.assertEqual(len(self.sent), 1)  # only the auth error, deduped
+
+    def test_transitional_states_wait(self):
+        self.step(); self.step()
+        for status in ("Pending", "Starting", "Stopping"):
+            self.set_status(status)
+            self.assertEqual(self.step(), "wait")
+        self.assertEqual(self.runs.installs(), [])
+        self.assertEqual(len(self.instances()), 1)
+
+    def test_stopped_is_started(self):
+        self.step(); self.step(); self.steps_until("deployed")
+        self.set_status("Stopped")
+        self.assertEqual(self.step(), "started")
+        self.assertEqual(list(self.instances().values())[0]["Status"], "Running")
+        self.assertEqual(len(self.runs.installs()), 1)  # same instance, already deployed: no reinstall
+
+    def test_new_instance_is_deployed_once(self):
+        self.step()
+        self.assertEqual(self.step(), "created")
+        self.assertEqual(self.step(), "deployed")
+        self.assertEqual(self.step(), "ok")
+        self.assertEqual(self.step(), "ok")
+        self.assertEqual(len(self.runs.installs()), 1)
+        self.assertNotIn("disk", self.runs.installs()[0])
+        self.assertIn("--state", self.runs.installs()[0])
+        self.assertEqual(self.st.deployed_instance_id, self.st.instance_id)
+        ok = [t for t in self.sent if "重建成功" in t]
+        self.assertEqual(len(ok), 1)
+        self.assertIn(self.st.eip_ip, ok[0])
+        self.assertIn("spot", ok[0])
+        self.assertIn("耗時", ok[0])
+        self.assertEqual(store.load(self.data, "s1"), self.st)
+
+    def test_resume_after_restart(self):
+        keys = provision.ensure_keys(self.data, "s1")
+        base = store.SiteState()
+        provision.ensure_base(self.api, self.cfg, base, sleep=noop)
+        provision.ensure_keypair(self.api, self.cfg, keys)
+        provision.create_instance(self.api, self.cfg, base, provision.user_data(keys, self.cfg))
+        self.assertEqual(len(self.instances()), 1)  # Stopped, EIP not bound; the guard's state is empty
+        self.steps_until("deployed")
+        s = self.api.state()
+        iid = list(s["instance"])[0]
+        self.assertEqual(len(s["instance"]), 1)
+        self.assertEqual(s["instance"][iid]["Status"], "Running")
+        self.assertEqual([e["InstanceId"] for e in s["eip"].values()], [iid])
+        self.assertEqual(len(self.runs.installs()), 1)
+
+    def test_pause_between_steps(self):
+        self.assertEqual(self.step(), "missing-1")
+        flag = lambda: store.set_paused(self.data, "s1", True)
+        # paused right after the base resources exist: the instance is not created
+        self.assertEqual(self.step(Hooked(self.api, "AllocateEipAddress", flag)), "skip-paused")
+        self.assertEqual(len(self.instances()), 0)
+        store.set_paused(self.data, "s1", False)
+        self.assertEqual(self.step(), "created")
+        # paused right after the instance was started: no deploy
+        self.assertEqual(self.step(Hooked(self.api, "StartInstance", flag)), "skip-paused")
+        self.assertEqual(self.runs.installs(), [])
+        self.assertEqual(self.step(), "skip-paused")
+        store.set_paused(self.data, "s1", False)
+        self.assertEqual(self.step(), "deployed")
+
+    def test_deploy_failure_is_reported_and_retried(self):
+        self.step(); self.step()
+        self.runs = type("Bad", (Runs,), {"__call__": lambda s, argv, **kw: CompletedProcess(argv, 1, "", "boom")})()
+        self.assertEqual(self.step(), "failed")
+        self.assertEqual(self.st.deployed_instance_id, "")
+        self.assertTrue(any("重建失敗" in t for t in self.sent))
+        self.runs = Runs()
+        self.assertEqual(self.step(), "deployed")
+
+    def test_payg_fallback_notifies(self):
+        self.api = make_api(self.dir, {"no_stock": ["t1"]})
+        self.step(); self.step()
+        self.assertEqual(self.st.billing, "payg")
+        self.assertTrue(any("按量" in t for t in self.sent))
+
+
+if __name__ == "__main__":
+    unittest.main()

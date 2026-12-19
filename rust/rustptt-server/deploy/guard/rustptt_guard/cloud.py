@@ -49,6 +49,11 @@ def classify(returncode, stdout, stderr):
     return CloudError(code, msg)
 
 
+def cloud_env(environ) -> dict:
+    """The aliyun CLI only needs its own credentials, not the server password or the Telegram token."""
+    return {k: v for k, v in environ.items() if k != "RUSTPTT_SERVER_PASSWORD" and not k.startswith("TELEGRAM_")}
+
+
 class Aliyun:
     def __init__(self, region, env, runner=subprocess.run, binary="aliyun"):
         self.region, self.env, self.runner, self.binary = region, env, runner, binary

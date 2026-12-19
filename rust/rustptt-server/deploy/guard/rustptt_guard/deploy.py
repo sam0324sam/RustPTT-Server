@@ -124,3 +124,11 @@ def udp_ping(host, port, timeout=2.0) -> bool:
         except OSError:
             return False
     return len(data) == 24 and data[4:12] == ident
+
+
+def wait_ping(ping, host, port, sleep, tries=30):
+    for _ in range(tries):
+        if ping(host, port):
+            return True
+        sleep(2)
+    return False

@@ -1,0 +1,125 @@
+"""The watch loop: every round, compare the cloud with what should be there and fix the difference."""
+import logging
+import subprocess
+import time
+from pathlib import Path
+
+from . import config, deploy, provision, store
+from .cloud import Aliyun, AuthError, CloudError, Throttled, Transient, cloud_env
+from .notify import Notifier
+
+log = logging.getLogger("rustptt_guard")
+
+
+def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=time.sleep,
+         run=subprocess.run, http_get=deploy.http_get, ping=deploy.udp_ping) -> str:
+    """One round for one site. Returns what it did: skip-paused, api-error, wait, missing-1, created,
+    started, deployed, ok or failed."""
+    name = cfg.name
+
+    def paused():
+        return store.is_paused(data_dir, name)
+
+    def save():
+        store.save(data_dir, name, st)
+
+    def api_error(e):
+        log.warning("%s: cloud API error, taking no action: %s", name, e)
+        if isinstance(e, AuthError):
+            notifier.send(f"auth-{name}", f"RustPTT {name} 阿里雲認證錯誤: {e.code}")
+        return "api-error"
+
+    if paused():
+        return "skip-paused"
+    try:
+        items = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg)).get("Instances", {}).get("Instance", [])
+    except CloudError as e:  # whatever went wrong, a failed look is not proof that the instance is gone
+        return api_error(e)
+    try:
+        if not items:
+            st.missing_streak += 1
+            save()
+            if st.missing_streak < 2:
+                notifier.send(f"missing-{name}", f"RustPTT {name} 的 VPS 不見了，再確認一次")
+                return "missing-1"
+            return _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save)
+        inst = items[0]
+        st.missing_streak = 0
+        provision.adopt(st, inst)
+        save()
+        status = inst.get("Status")
+        if status not in ("Running", "Stopped"):  # Pending, Starting, Stopping...: let it settle
+            return "wait"
+        if status == "Running" and st.instance_id == st.deployed_instance_id:
+            return "ok"
+        if not st.eip_id or not st.eip_ip:  # state lost: the tags find everything again
+            provision.ensure_base(cloud, cfg, st, sleep=sleep)
+            save()
+        if status == "Stopped":
+            provision.bind_and_start(cloud, st, sleep=sleep)
+            if paused():
+                return "skip-paused"
+            if st.instance_id == st.deployed_instance_id:  # restarted, and the server on it is already installed
+                return "started"
+        return _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save)
+    except (AuthError, Throttled, Transient) as e:
+        return api_error(e)
+    except Exception as e:  # NoStock, DeployError, TimeoutError...: say so, and try again next round
+        log.warning("%s: step failed: %s: %s", name, type(e).__name__, e)
+        notifier.send(f"failed-{name}", f"RustPTT {name} 重建失敗: {type(e).__name__}: {str(e)[:200]}")
+        return "failed"
+
+
+def _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save):
+    keys = provision.ensure_keys(data_dir, cfg.name)
+    st.rebuild_started = st.rebuild_started or clock()
+    provision.ensure_base(cloud, cfg, st, sleep=sleep)
+    save()
+    if paused():
+        return "skip-paused"
+    provision.ensure_keypair(cloud, cfg, keys)
+    if paused():
+        return "skip-paused"
+    provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg))
+    st.missing_streak = 0
+    save()
+    if st.billing == "payg":
+        notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式無庫存，改開按量付費 {st.instance_type}")
+    return "created"
+
+
+def _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save):
+    site = Path(data_dir) / cfg.name
+    provision.write_known_hosts(provision.ensure_keys(data_dir, cfg.name), st.eip_ip)
+    bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
+    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep)
+    if not deploy.wait_ping(ping, st.eip_ip, cfg.port, sleep):
+        raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
+    st.deployed_instance_id = st.instance_id
+    took = f", 耗時 {int(clock() - st.rebuild_started)} 秒" if st.rebuild_started else ""
+    st.rebuild_started = 0.0
+    save()
+    notifier.send(f"rebuilt-{cfg.name}", f"RustPTT {cfg.name} 重建成功: {st.eip_ip}, {st.instance_type} "
+                  f"({st.billing}){took}", dedupe_s=0)
+    return "deployed"
+
+
+def run(config_dir, data_dir, *, interval=60, clock=time.time, sleep=time.sleep, env=None,
+        notifier=None, cloud_factory=Aliyun, step_fn=step):
+    """Loop forever over every site in config_dir. One site failing never stops the others."""
+    secrets = config.load_secrets(env if env is not None else {})
+    notifier = notifier or Notifier(secrets.telegram_token, secrets.telegram_chat_id, data_dir)
+    while True:
+        for conf in sorted(Path(config_dir).glob("*.conf")):
+            name = conf.stem
+            try:
+                cfg = config.load_site(config_dir, name)
+                st = store.load(data_dir, name)
+                cloud = cloud_factory(cfg.region, cloud_env(env))
+                step_fn(cloud, cfg, st, secrets, notifier, data_dir, clock=clock)
+            except Exception as e:
+                log.exception("%s: watch round failed", name)
+                notifier.send(f"error-{name}", f"RustPTT {name} 監控出錯: {type(e).__name__}: {str(e)[:200]}")
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+        (Path(data_dir) / "heartbeat").write_text(str(int(clock())))
+        sleep(interval)
