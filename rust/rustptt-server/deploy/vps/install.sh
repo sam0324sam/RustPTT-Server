@@ -418,80 +418,39 @@ fi
 # with sshd -t first, and applied with a reload (existing sessions are kept).
 SSHD_DROPIN=/etc/ssh/sshd_config.d/10-rustptt.conf
 reload_sshd() { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; }
-# Fills usable_keys with one line per key that can really log in as the account that is running
-# this install ($SUDO_USER, else root). A line counts only if ssh-keygen accepts it AND its options
-# are ones sshd accepts and that do not stop a login: no forced command=, no cert-authority, no
-# expiry-time, and every option name is a known OpenSSH one (sshd rejects the whole file's line
-# for a typo such as no-ptty). from= keys count and are shown with their restriction. A
-# rejected line is reported with the reason, never with the key material.
+# Fills usable_keys with one line per key that can log in as the account that is running this
+# install ($SUDO_USER, else root). Deliberately strict, so no sshd option parsing is guessed at:
+# a line counts only if (1) after leading spaces/tabs its first field is exactly a known key type
+# (so any line with an options field, from=, restrict, command=, ... does not count), (2) the
+# second field looks like base64, and (3) ssh-keygen accepts it. Rejected lines are reported by
+# line number, never with key material.
 usable_keys=()
-opt_err=""
-opt_from=""
-# check_options OPTS: sets opt_err (empty = fine) and opt_from. OPTS is the options field;
-# quoted values may hold commas and spaces.
-check_options() {
-  local o=$1 n=${#1} i c tok="" inq=0 name
-  opt_err=""; opt_from=""
-  for ((i = 0; i <= n; i++)); do
-    c=${o:i:1}
-    if [ "$inq" -eq 1 ]; then
-      if [ "$c" = '\' ]; then tok+="$c${o:i+1:1}"; i=$((i + 1)); continue; fi
-      [ "$c" != '"' ] || inq=0
-      tok+=$c; continue
-    fi
-    if [ "$c" = '"' ]; then inq=1; tok+=$c; continue; fi
-    if [ "$c" = , ] || [ "$i" -eq "$n" ]; then
-      if [ -n "$tok" ]; then
-        name=${tok%%=*}; name=${name,,}
-        case "$name" in
-          agent-forwarding|environment|no-agent-forwarding|no-port-forwarding|no-pty|no-user-rc|no-x11-forwarding|permitlisten|permitopen|port-forwarding|pty|no-touch-required|verify-required|restrict|tunnel|user-rc|x11-forwarding) ;;
-          from) opt_from=${tok#*=} ;;
-          command) opt_err="forced command" ;;
-          cert-authority) opt_err="certificate authority line, not a login key" ;;
-          expiry-time) opt_err="has an expiry-time" ;;
-          *)
-            if [[ "$name" =~ ^[a-z0-9-]{1,30}$ ]]; then opt_err="unknown option '$name' (sshd would reject the line)"
-            else opt_err="malformed option (sshd would reject the line)"; fi ;;
-        esac
-      fi
-      tok=""; continue
-    fi
-    tok+=$c
-  done
-  if [ "$inq" -eq 1 ] && [ -z "$opt_err" ]; then opt_err="unterminated quote in options"; fi
-  return 0
-}
 collect_keys() {  # collect_keys FILE
-  local f=$1 line opts fp tmp n=0 i c inq
+  local f=$1 line f1 f2 rest fp tmp n=0 tab=$'\t'
   [ -f "$f" ] || return 0
   tmp=$(mktemp)
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
     line=${line%$'\r'}
-    line=${line#"${line%%[![:space:]]*}"}
+    line=${line#"${line%%[! $tab]*}"}
     [[ "$line" =~ ^(#|$) ]] && continue
+    read -r f1 f2 rest <<<"$line" || true
+    case "$f1" in
+      ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+      *)
+        if [[ "$line" =~ [[:space:]](ssh-|ecdsa-|sk-) ]]; then
+          echo "WARNING: line $n of $f: key with options is not counted; password login stays on unless another plain key exists" >&2
+        else
+          echo "WARNING: line $n of $f: not counted, not a valid ssh key" >&2
+        fi
+        continue ;;
+    esac
     printf '%s\n' "$line" >"$tmp"
-    if ! fp=$(ssh-keygen -lf "$tmp" 2>/dev/null); then
-      echo "WARNING: not counting line $n of $f: not a valid ssh key" >&2
+    if ! [[ "$f2" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || ! fp=$(ssh-keygen -lf "$tmp" 2>/dev/null); then
+      echo "WARNING: line $n of $f: not counted, not a valid ssh key" >&2
       continue
     fi
-    opts=""
-    if ! [[ "$line" =~ ^(ssh-|ecdsa-|sk-) ]]; then
-      inq=0
-      for ((i = 0; i < ${#line}; i++)); do
-        c=${line:i:1}
-        if [ "$inq" -eq 1 ] && [ "$c" = '\' ]; then i=$((i + 1)); continue; fi
-        if [ "$c" = '"' ]; then inq=$((1 - inq)); continue; fi
-        if [ "$inq" -eq 0 ] && [[ "$c" == [[:space:]] ]]; then break; fi
-      done
-      opts=${line:0:i}
-    fi
-    check_options "$opts"
-    if [ -n "$opt_err" ]; then
-      echo "WARNING: not counting line $n of $f: $opt_err" >&2
-      continue
-    fi
-    usable_keys+=("$fp${opt_from:+  [only from: $opt_from]}")
+    usable_keys+=("$fp")
   done <"$f"
   rm -f "$tmp"
 }
@@ -518,11 +477,12 @@ else
       rm -f "$SSHD_DROPIN"
       if sshd -t 2>/dev/null; then
         reload_sshd || echo "WARNING: could not reload sshd; the change applies at its next start." >&2
-        eff_pw=$( (sshd -T 2>/dev/null || true) | awk '$1 == "passwordauthentication" { print $2 }')
+        eff_pw=unknown
+        if eff=$(sshd -T 2>/dev/null); then eff_pw=$(awk '$1 == "passwordauthentication" { print $2 }' <<<"$eff"); fi
         if [ "$eff_pw" = yes ]; then
           echo "WARNING: removed $SSHD_DROPIN from an earlier run: password login is ON again, because no usable key is left for $ssh_acct." >&2
         else
-          echo "WARNING: removed $SSHD_DROPIN from an earlier run (no usable key is left for $ssh_acct); sshd still reports passwordauthentication=${eff_pw:-unknown} from another setting." >&2
+          echo "WARNING: removed $SSHD_DROPIN from an earlier run (no usable key is left for $ssh_acct); sshd still reports passwordauthentication=${eff_pw:-unknown} (unknown means sshd -T failed)." >&2
         fi
       else
         cp -p "$ssh_bak" "$SSHD_DROPIN"
@@ -548,11 +508,15 @@ EOF
       printf '  %s\n' "${usable_keys[@]}"
       echo "  (to keep password logins, re-run with --no-ssh-hardening)"
       reload_sshd || echo "WARNING: could not reload sshd; the change applies at its next start." >&2
-      echo "sshd now reports: $( (sshd -T 2>/dev/null || true) | grep -E '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin) ' | paste -sd, - )"
       # Another file may win over ours (the first value found is used).
-      eff=$(sshd -T 2>/dev/null || true)
-      if ! grep -qx 'passwordauthentication no' <<<"$eff" || ! grep -qx 'kbdinteractiveauthentication no' <<<"$eff" \
-         || ! grep -Eqx 'permitrootlogin (prohibit-password|without-password)' <<<"$eff"; then
+      if ! eff=$(sshd -T 2>/dev/null); then
+        eff=""
+        echo "WARNING: sshd now reports: unknown (sshd -T failed)" >&2
+      else
+        echo "sshd now reports: $(grep -E '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin) ' <<<"$eff" | paste -sd, -)"
+      fi
+      if [ -n "$eff" ] && { ! grep -qx 'passwordauthentication no' <<<"$eff" || ! grep -qx 'kbdinteractiveauthentication no' <<<"$eff" \
+         || ! grep -Eqx 'permitrootlogin (prohibit-password|without-password)' <<<"$eff"; }; then
         echo "WARNING: another sshd setting overrides the key-only drop-in (password login or root login):" >&2
         grep -lEi '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin)' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | grep -v "^$SSHD_DROPIN\$" | sed 's/^/WARNING:   /' >&2 || true
       fi

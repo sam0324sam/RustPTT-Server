@@ -237,19 +237,31 @@ EOF
 remote_docker "sed 's/^/command=\"echo please login as debian\",no-pty /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
 reinstall --server-password ci-test || echo "info reinstall (command=) failed"
 run_via=remote_docker run_checks <<'EOF'
-check "command= key does not count: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'forced command' /tmp/ssh-install.log"
+check "command= key does not count: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'key with options is not counted' /tmp/ssh-install.log"
 EOF
 # d) Leading blanks must not hide a forced command.
 remote_docker "sed 's/^/   command=\"echo please login as debian\" /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
 reinstall --server-password ci-test || echo "info reinstall (blank command=) failed"
 run_via=remote_docker run_checks <<'EOF'
-check "leading-space command= key: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'forced command' /tmp/ssh-install.log"
+check "leading-space command= key: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'key with options is not counted' /tmp/ssh-install.log"
 EOF
 # e) An option sshd rejects (typo) makes the line useless even though ssh-keygen reads the key.
 remote_docker "sed 's/^/no-ptty /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
 reinstall --server-password ci-test || echo "info reinstall (no-ptty) failed"
 run_via=remote_docker run_checks <<'EOF'
-check "no-ptty typo key: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q \"unknown option 'no-ptty'\" /tmp/ssh-install.log"
+check "no-ptty typo key: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'key with options is not counted' /tmp/ssh-install.log"
+EOF
+# f) from= without quotes: sshd rejects it; never counted (nor any other options field).
+remote_docker "sed 's/^/from=127.0.0.1 /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
+reinstall --server-password ci-test || echo "info reinstall (from=) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "unquoted from= key: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'key with options is not counted' /tmp/ssh-install.log"
+EOF
+# g) A plain key with leading blanks is a usable key.
+remote_docker "sed 's/^/  \t /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
+reinstall --server-password ci-test || echo "info reinstall (indented key) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "plain key with leading blanks: drop-in installed" "test -f /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication no'"
 EOF
 remote_docker "mv -f /root/authorized_keys.aside /root/.ssh/authorized_keys" || true
 reinstall --server-password ci-test || echo "info reinstall (keys) failed"

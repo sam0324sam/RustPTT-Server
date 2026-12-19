@@ -106,7 +106,8 @@ The server notices a new APK within 30 s and logs `ota: offering <version_name> 
 A VPS already has ssh open to the internet, so `install.sh` makes sshd key-only: it writes
 `/etc/ssh/sshd_config.d/10-rustptt.conf` (`PasswordAuthentication no`,
 `KbdInteractiveAuthentication no`, `PermitRootLogin prohibit-password`), but only when root (or
-the `sudo` user) already has a key in `authorized_keys`. Without a key it changes nothing and
+the `sudo` user) already has a plain key in `authorized_keys` (a line with options such as
+`from=` or `command=` is not counted). Without a key it changes nothing and
 prints a warning. The drop-in is checked with `sshd -t` and applied with a reload, so open
 sessions survive; the output lists the key fingerprints that can still log in. If another sshd
 file overrides the settings, the installer names it. Add the key first, or pass
