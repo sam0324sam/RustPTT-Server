@@ -21,7 +21,8 @@
 #                           (rustptt-ota) whose only power is to drop latest.apk/latest.json into
 #                           /var/lib/rustptt-ota, which the server offers to the radios. FILE
 #                           holds the CI public key(s), one per line; keys are added, never
-#                           duplicated. Needs jq (installed if missing).
+#                           duplicated. Needs jq (installed if missing; if no package
+#                           mirror is reachable the install goes on and only OTA waits).
 #   --rollback              go back to the version the last upgrade replaced: swap the installed
 #                           binary and unit with the kept .prev copies, restart and wait up to
 #                           20 s for it (exit 1 if not ready). Must be the only option; nothing
@@ -73,6 +74,14 @@ ota_key=""
 
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
+warn() { echo "warning: $*" >&2; }
+# apt_install PKG...: one bounded try that returns non-zero instead of exiting. A server whose
+# package mirror is unreachable still gets a working voice server; only the extras are skipped.
+apt_install() {
+  local o=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+  timeout 300 apt-get "${o[@]}" update -q >/dev/null 2>&1 &&
+    DEBIAN_FRONTEND=noninteractive timeout 300 apt-get "${o[@]}" install -y -q --no-install-recommends "$@" >/dev/null 2>&1
+}
 
 # --rollback is handled on its own, before anything else.
 rollback=0
@@ -369,8 +378,7 @@ if [ -n "$data_disk" ]; then
   # mkfs.ext4, and e2fsck for the boot-time fsck; wipefs is in util-linux.
   if ! command -v mkfs.ext4 >/dev/null || ! command -v wipefs >/dev/null; then
     step "installing e2fsprogs"
-    apt-get update -q >/dev/null
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends e2fsprogs util-linux >/dev/null
+    apt_install e2fsprogs util-linux || die "could not install e2fsprogs (is a package mirror reachable?)"
   fi
   sigs=$(disk_signatures "$disk_dev")
   if [ -z "$sigs" ]; then
@@ -387,8 +395,10 @@ fi
 
 if [ "$firewall" -eq 1 ] && ! command -v nft >/dev/null; then
   step "installing nftables"
-  apt-get update -q >/dev/null
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends nftables >/dev/null
+  if ! apt_install nftables; then
+    warn "could not install nftables (no package mirror reachable?); continuing without the firewall, the cloud security group still filters inbound"
+    firewall=0
+  fi
 fi
 
 step "service user and directories"
@@ -433,8 +443,7 @@ if [ -n "$ota_key" ] || id "$OTA_USER" >/dev/null 2>&1; then
   step "OTA receiver ($OTA_USER, $OTA_DIR)"
   if ! command -v jq >/dev/null; then
     step "installing jq"
-    apt-get update -q >/dev/null
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends jq >/dev/null
+    apt_install jq || warn "could not install jq (no package mirror reachable?); APK pushes from CI are refused until jq is installed"
   fi
   if ! id "$OTA_USER" >/dev/null 2>&1; then
     useradd --system --create-home --home-dir "/home/$OTA_USER" --shell /bin/sh "$OTA_USER"
