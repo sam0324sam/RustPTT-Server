@@ -67,7 +67,8 @@ jobs:
           tar -tzvf "rust/dist/$NAME.tar.gz"
           tmp=$(mktemp -d) && tar -xzf "rust/dist/$NAME.tar.gz" -C "$tmp"
           file "$tmp/$NAME/rustptt-server"
-          file "$tmp/$NAME/rustptt-server" | grep -q 'statically linked' || { echo "::error::binary is not static"; exit 1; }
+          # x86_64 musl binaries are static-pie, aarch64 ones plain static; neither has an interpreter.
+          file "$tmp/$NAME/rustptt-server" | grep -Eq 'statically linked|static-pie linked' || { echo "::error::binary is not static"; exit 1; }
           (cd "$tmp/$NAME" && sha256sum -c SHA256SUMS && cat VERSION)
       - name: Install into a simulated Debian 13 VPS
         run: rust/rustptt-server/deploy/vps/test/run-vps-sim.sh --bundle "rust/dist/$NAME.tar.gz" --server-password ci-test
