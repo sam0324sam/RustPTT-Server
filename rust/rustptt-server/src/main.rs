@@ -6,8 +6,33 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+const USAGE: &str = "\
+usage: rustptt-server                     run the server (settings come from the environment)
+       rustptt-server request-log <name>  queue a log request for <name> and exit
+       rustptt-server --version | -V      print the version and exit
+       rustptt-server --help | -h         print this help and exit";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Informational flags and typos are answered before anything else: they must never start a
+    // server or create state in the data directory.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("request-log") => {}
+        Some("--version" | "-V") => {
+            println!("rustptt-server {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some(other) => {
+            eprintln!("unknown argument: {other}\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_env("RUSTPTT_LOG").unwrap_or_else(|_| EnvFilter::new("info")))
         .with_target(false)
@@ -17,7 +42,6 @@ async fn main() -> anyhow::Result<()> {
     let cfg = rustptt_server::Config::from_env()?;
 
     // `rustptt-server request-log <name>` queues a log request and exits; it never starts the server.
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("request-log") {
         return request_log(&cfg, &args[1..]);
     }
