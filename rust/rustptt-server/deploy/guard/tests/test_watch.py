@@ -156,7 +156,7 @@ class WatchTest(unittest.TestCase):
         provision.ensure_keypair(self.api, self.cfg, keys)
         provision.create_instance(self.api, self.cfg, base, provision.user_data(keys, self.cfg))
         self.assertEqual(len(self.instances()), 1)  # Stopped, EIP not bound; the guard's state is empty
-        self.st = store.SiteState()
+        self.st = store.SiteState(deployed_instance_id="i-old")  # a rebuild in progress: a stale id
         self.steps_until("deployed")
         s = self.api.state()
         iid = list(s["instance"])[0]
@@ -249,6 +249,26 @@ class WatchTest(unittest.TestCase):
             self.assertEqual(self.step(), "not-set-up")
         self.assertEqual(self.api.state().get("instance", {}), {})
         self.assertEqual(self.api.state().get("vpc", {}), {})
+
+    def test_instance_made_by_up_is_not_touched(self):
+        self.st = store.SiteState()
+        tag = {"Tag.1.Key": "rustptt-site", "Tag.1.Value": "s1"}
+        self.api.call("ecs", "CreateInstance", InstanceType="t1", **tag)  # up created it, has not deployed yet
+        self.set_status("Running")
+        seen = []
+
+        class Rec:
+            def __init__(s, inner):
+                s.inner = inner
+
+            def call(s, product, action, **params):
+                seen.append(action)
+                return s.inner.call(product, action, **params)
+        for _ in range(3):
+            self.assertEqual(self.step(Rec(self.api)), "not-set-up")
+        self.assertEqual(seen, [])
+        self.assertEqual(self.runs.installs(), [])
+        self.assertEqual(len(self.instances()), 1)
 
     def test_two_tagged_instances_pick_one_and_keep_it(self):
         tag = {"Tag.1.Key": "rustptt-site", "Tag.1.Value": "s1"}

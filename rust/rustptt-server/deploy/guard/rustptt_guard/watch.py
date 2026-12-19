@@ -32,6 +32,8 @@ def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=
 
     if paused():
         return "skip-paused"
+    if not st.deployed_instance_id:  # `up` owns the first build (and lost state): the watch only rebuilds
+        return "not-set-up"
     try:
         r = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg))
         if "Instances" not in r:  # only an explicit empty list counts as "gone"
@@ -41,8 +43,6 @@ def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=
         return api_error(e)
     try:
         if not items:
-            if not st.deployed_instance_id:  # `up` owns the first build; the watch only rebuilds
-                return "not-set-up"
             st.missing_streak += 1
             save()
             if st.missing_streak < 2:
