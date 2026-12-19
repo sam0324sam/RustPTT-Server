@@ -101,12 +101,14 @@ run_checks() {
 }
 
 echo "### fresh install"
-"$deploy" "$@" --ota-key "$key_dir/ota.pub" "$host" | tee "$key_dir/install1.log"
+"$deploy" "$@" --ota-key "$key_dir/ota.pub" "$host" 2>&1 | tee "$key_dir/install1.log"
 echo "### upgrade (same bundle again)"
 "$deploy" "$@" "$host"
+# The sim's sshd keeps Debian's default (password login on): install.sh must only warn about it.
+pw_warn=0; grep -q '^WARNING: ssh password login is ON' "$key_dir/install1.log" && pw_warn=1
 
 echo "### checks"
-run_checks <<'EOF'
+run_checks pw_warn="$pw_warn" <<'EOF'
 check "service active"              "systemctl is-active --quiet rustptt-server"
 check "service enabled at boot"     "systemctl is-enabled --quiet rustptt-server"
 check "firewall table loaded"       "nft list table inet rustptt"
@@ -120,7 +122,7 @@ check "ota dir and env"             "[ \$(stat -c %a:%U /var/lib/rustptt-ota) = 
 check "firewall allows ssh on 22"   "nft list chain inet rustptt input | grep -E 'tcp dport .*22.*accept'"
 check "ssh new-connection limit"      "nft list chain inet rustptt input | grep -q 'limit rate over 10/minute burst 20 packets'"
 check "RustPTT new-connection limit"  "nft list chain inet rustptt input | grep -q 'limit rate over 30/minute burst 60 packets'"
-check "sshd key-only drop-in"   "test -f /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication no' && sshd -T | grep -qx 'kbdinteractiveauthentication no' && sshd -T | grep -Eqx 'permitrootlogin (prohibit-password|without-password)'"
+check "ssh password login only reported" "[ \$pw_warn -eq 1 ] && ! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication yes'"
 echo "info server RSS: $(ps -o rss= -C rustptt-server | awk '{printf "%.0f MiB", $1/1024}')"
 echo "info memory: $(free -m | awk '/^Mem:/ {print $3 " MiB used of " $2}')"
 echo "info journal: $(journalctl -u rustptt-server -o cat | grep -E 'listening' | tail -n1)"
@@ -208,66 +210,6 @@ run_checks c="$c" mnt="$mnt" <<'EOF'
 check "disk taken over within 35 s" "log_since \"\$c\" \"locations: disk mode.*\$mnt\" 35"
 check "sentinel survived"           "[ -f \$mnt/sentinel ]"
 check "ota setup kept without --ota-key" "[ \$(grep -c '^restrict,command=' /home/rustptt-ota/.ssh/authorized_keys) -eq 1 ] && grep -q '^RUSTPTT_OTA_DIR=' /etc/rustptt-server/rustptt-server.env"
-EOF
-
-echo "### ssh hardening: only from a key-authenticated ssh session; opt-out removes"
-fp=$(ssh-keygen -lf "$key_dir/id.pub" | awk '{print $2}')
-fp_ok=0; grep -qF -- "$fp" "$key_dir/install1.log" && fp_ok=1
-proof_ok=0; grep -q 'this session logged in with publickey for root from' "$key_dir/install1.log" && proof_ok=1
-# What sshd offers a password-only client: "(publickey)" once password login is off.
-pw_try() {
-  ssh -p 2222 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o BatchMode=yes \
-    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$host" true 2>&1 \
-    | tr -d '\r' | grep -o 'Permission denied ([a-z,-]*)' || true
-}
-pw=$(pw_try)
-# An ssh session opened now must survive every install run below (sshd is reloaded, not restarted).
-ssh "${ssh_opts[@]}" "$host" 'sleep 100; echo alive' >"$key_dir/alive2" 2>/dev/null &
-alive2_pid=$!
-sleep 2
-run_via=remote_docker run_checks fp_ok="$fp_ok" proof_ok="$proof_ok" pw="$pw" <<'EOF'
-check "key-session deploy names the session's key" "[ \$proof_ok -eq 1 ]"
-check "install output lists the root key fingerprint" "[ \$fp_ok -eq 1 ]"
-check "password login refused after a key-session deploy" "[ \"\$pw\" = 'Permission denied (publickey)' ]"
-EOF
-# Runs install.sh from the newest bundle directory, by default through docker exec (no ssh
-# session, so no SSH_CONNECTION), with $pre prepended, and stores the output in /tmp/ssh-install.log.
-reinstall() { ${via:-remote_docker} "cd \$(ls -dt /root/rustptt-server-vps-*/ | head -n1) && ${pre:-} ./install.sh $* >/tmp/ssh-install.log 2>&1"; }
-no_proof="grep -q 'not in an ssh session that sshd accepted with a key for root' /tmp/ssh-install.log && grep -q 're-run deploy.sh' /tmp/ssh-install.log && grep -q 'sshd reports: .*passwordauthentication' /tmp/ssh-install.log"
-# a) Without proof an existing drop-in is left exactly as it is.
-remote_docker "cp -p /etc/ssh/sshd_config.d/10-rustptt.conf /tmp/dropin.before" || true
-reinstall --server-password ci-test || echo "info reinstall (docker exec, drop-in present) failed"
-run_via=remote_docker run_checks no_proof="$no_proof" <<'EOF'
-check "no ssh session: existing drop-in kept" "cmp -s /tmp/dropin.before /etc/ssh/sshd_config.d/10-rustptt.conf && eval \"\$no_proof\""
-EOF
-# b) The opt-out removes it, checked with sshd -t and applied with a reload.
-reinstall --server-password ci-test --no-ssh-hardening || echo "info reinstall (opt-out) failed"
-ssh_works=0; remote true && ssh_works=1
-pw=$(pw_try)
-run_via=remote_docker run_checks ssh_works="$ssh_works" pw="$pw" <<'EOF'
-check "opt-out removes the drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication yes' && grep -q 'sshd now reports: .*passwordauthentication yes' /tmp/ssh-install.log && [ \"\$pw\" = 'Permission denied (publickey,password)' ]"
-check "ssh still works with key auth" "[ \$ssh_works -eq 1 ]"
-EOF
-# c) docker exec (no SSH_CONNECTION) with keys present: no new drop-in.
-reinstall --server-password ci-test || echo "info reinstall (docker exec) failed"
-run_via=remote_docker run_checks no_proof="$no_proof" <<'EOF'
-check "no ssh session: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && eval \"\$no_proof\""
-EOF
-# d) SSH_CONNECTION forged: the real client address, but a port no sshd log line has.
-fake=$(remote_docker "journalctl -q -o cat _COMM=sshd-session | grep 'Accepted publickey for root' | tail -n1 | awk '{print \$6, 1, \"127.0.0.1\", 22}'") || true
-pre="SSH_CONNECTION='$fake'" reinstall --server-password ci-test || echo "info reinstall (forged SSH_CONNECTION) failed"
-run_via=remote_docker run_checks fake="$fake" no_proof="$no_proof" <<'EOF'
-check "forged SSH_CONNECTION: no drop-in" "[ -n \"\$fake\" ] && ! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && eval \"\$no_proof\""
-EOF
-# e) install.sh as root over a key-authenticated ssh session (what deploy.sh does) puts it back,
-# so the scenarios after this one run on the default configuration.
-via=remote reinstall --server-password ci-test || echo "info reinstall (ssh) failed"
-pw=$(pw_try)
-wait "$alive2_pid" || true
-alive2=$(cat "$key_dir/alive2")
-run_via=remote_docker run_checks alive2="$alive2" pw="$pw" <<'EOF'
-check "key ssh session: drop-in installed" "test -f /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'this session logged in with publickey for root from' /tmp/ssh-install.log && [ \"\$pw\" = 'Permission denied (publickey)' ]"
-check "established ssh survives the sshd reloads" "[ \"\$alive2\" = alive ]"
 EOF
 
 echo "### firewall: ssh flood"

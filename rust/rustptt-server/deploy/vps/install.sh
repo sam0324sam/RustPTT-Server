@@ -22,10 +22,6 @@
 #                           /var/lib/rustptt-ota, which the server offers to the radios. FILE
 #                           holds the CI public key(s), one per line; keys are added, never
 #                           duplicated. Needs jq (installed if missing).
-#   --no-ssh-hardening      don't add the key-only sshd drop-in (and remove it if an earlier
-#                           run installed it). Without this option, password logins over ssh
-#                           are turned off, but only when install.sh runs in an ssh session that
-#                           sshd accepted with a key for root (as deploy.sh does).
 #
 # Re-running is an upgrade: the binary and unit files are replaced and the service restarted.
 # The env file, state, swap, data disk and OTA setup are kept unless an option above changes them.
@@ -55,7 +51,6 @@ firewall=1
 data_disk=""
 format_new_disk=0
 ota_key=""
-ssh_hardening=1
 
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
@@ -70,8 +65,7 @@ while [ $# -gt 0 ]; do
     --data-disk) data_disk=${2:?}; shift 2 ;;
     --format-new-disk) format_new_disk=1; shift ;;
     --ota-key) ota_key=${2:?}; shift 2 ;;
-    --no-ssh-hardening) ssh_hardening=0; shift ;;
-    -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
@@ -414,97 +408,14 @@ EOF
   install -m 0644 "$here/rustptt-firewall.service" "$UNIT_DIR/rustptt-firewall.service"
 fi
 
-# --- Key-only sshd. Never locks the admin out: password login goes off only when this install
-# runs in an ssh session that sshd itself accepted with a public key for this same account. That
-# session proves the key logs in to a shell, whatever authorized_keys options, file modes,
-# encoding or algorithm settings say. Checked with sshd -t, applied with a reload (sessions stay).
-SSHD_DROPIN=/etc/ssh/sshd_config.d/10-rustptt.conf
-reload_sshd() {
-  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
-    || echo "WARNING: could not reload sshd; the change applies at its next start." >&2
-}
-sshd_eff() {  # the effective password/root login settings, on one line
-  local eff
-  if eff=$(sshd -T 2>/dev/null); then
-    grep -E '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin) ' <<<"$eff" | paste -sd, -
-  else
-    echo "unknown (sshd -T failed)"
-  fi
-}
-# Prints sshd's log line for this session ("publickey for root from IP port N ssh2: KEY SHA256:...")
-# and succeeds only if sshd accepted it with a public key for the account running this install.
-# The newest "Accepted" line for the client address and port in $SSH_CONNECTION is this session's:
-# the port stays ours while the session is open. Journal lines are matched on _COMM (set by
-# journald, unlike the syslog tag) and read last, so they win over /var/log/auth.log.
-key_session_proof() {
-  local ip port line
-  read -r ip port _ <<<"${SSH_CONNECTION:-}" || true
-  [ -n "${port:-}" ] || return 1
-  line=$({ cat /var/log/auth.log 2>/dev/null
-           journalctl -q --since=-6h -o cat _COMM=sshd-session _COMM=sshd 2>/dev/null; } \
-         | grep -F " from $ip port $port " | grep 'Accepted ' | tail -n1) || true
-  [[ "$line" == *"Accepted publickey for $(id -un) from $ip port $port "* ]] || return 1
-  echo "${line#*Accepted }"
-}
-if [ "$ssh_hardening" -eq 0 ]; then
-  if [ -e "$SSHD_DROPIN" ]; then
-    step "ssh hardening: removing $SSHD_DROPIN"
-    ssh_bak=$(mktemp); cp -p "$SSHD_DROPIN" "$ssh_bak"
-    rm -f "$SSHD_DROPIN"
-    if sshd -t 2>/dev/null; then
-      reload_sshd
-      echo "sshd now reports: $(sshd_eff)"
-    else
-      cp -p "$ssh_bak" "$SSHD_DROPIN"
-      echo "WARNING: sshd -t failed without the drop-in; left $SSHD_DROPIN in place." >&2
-    fi
-    rm -f "$ssh_bak"
-  fi
-elif ! command -v sshd >/dev/null; then
-  echo "WARNING: sshd not found; skipping the key-only ssh drop-in." >&2
-else
-  step "ssh hardening: key-only logins"
-  ssh_acct=$(id -un)
-  if ! ssh_proof=$(key_session_proof); then
-    echo "WARNING: ssh password login left as it is: this run is not in an ssh session that sshd accepted with a key for $ssh_acct." >&2
-    echo "WARNING: sshd reports: $(sshd_eff)" >&2
-    echo "WARNING: to turn password login off, re-run deploy.sh (or install.sh as $ssh_acct) over an ssh session logged in with a key; --no-ssh-hardening silences this." >&2
-  elif ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
-    echo "WARNING: /etc/ssh/sshd_config does not include sshd_config.d/*.conf; skipping the key-only drop-in." >&2
-  else
-    install -d -m 0755 /etc/ssh/sshd_config.d
-    ssh_bak=""
-    if [ -e "$SSHD_DROPIN" ]; then ssh_bak=$(mktemp); cp -p "$SSHD_DROPIN" "$ssh_bak"; fi
-    cat >"$SSHD_DROPIN" <<'EOF'
-# Installed by RustPTT install.sh (remove this file or re-run with --no-ssh-hardening to undo)
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitRootLogin prohibit-password
-EOF
-    chmod 0644 "$SSHD_DROPIN"
-    if sshd -t 2>/dev/null; then
-      echo "Key-only ssh: this session logged in with $ssh_proof"
-      echo "Keys in $ssh_acct's authorized_keys (for information):"
-      ssh-keygen -lf "$(getent passwd "$ssh_acct" | cut -d: -f6)/.ssh/authorized_keys" 2>/dev/null | sed 's/^/  /' || true
-      echo "  (to keep password logins, re-run with --no-ssh-hardening)"
-      reload_sshd
-      # Another file may win over ours (the first value found is used).
-      eff=$(sshd_eff)
-      echo "sshd now reports: $eff"
-      if [ "${eff#unknown}" != "$eff" ]; then
-        echo "WARNING: could not verify that no other sshd setting overrides the drop-in." >&2
-      elif [[ ",$eff," != *",passwordauthentication no,"* || ",$eff," != *",kbdinteractiveauthentication no,"* \
-              || ! ",$eff," =~ ,permitrootlogin\ (prohibit-password|without-password), ]]; then
-        echo "WARNING: another sshd setting overrides the key-only drop-in (password login or root login):" >&2
-        grep -lEi '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin)' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | grep -v "^$SSHD_DROPIN\$" | sed 's/^/WARNING:   /' >&2 || true
-      fi
-    else
-      echo "WARNING: sshd -t rejected the key-only drop-in; keeping the old ssh configuration." >&2
-      if [ -n "$ssh_bak" ]; then cp -p "$ssh_bak" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
-    fi
-    [ -z "$ssh_bak" ] || rm -f "$ssh_bak"
-  fi
-fi
+# --- ssh password login: only reported, never changed (the VPS is created with a key pair, which
+# turns password login off; the admin logs in by key only).
+ssh_pw=$(sshd -T 2>/dev/null | awk '$1 == "passwordauthentication" { print $2 }') || ssh_pw=""
+case "$ssh_pw" in
+  no) echo "ssh password login: off (ok)" ;;
+  yes) echo "WARNING: ssh password login is ON: create the VPS with a key pair, or set PasswordAuthentication no yourself" >&2 ;;
+  *) echo "ssh password login: unknown (sshd -T failed)" ;;
+esac
 
 # --- Data disk. Order: stop the service, format (only a disk found blank above), mount, then
 # import --state below, then start.

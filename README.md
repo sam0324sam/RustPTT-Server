@@ -172,11 +172,10 @@ cd rustptt-server-<ver>-linux-x86_64        # 解開後含 rustptt-server 的資
 | `--data-disk ID_OR_DEV` | 定位歷史放另一顆硬碟（阿里雲磁碟 ID 或 `/dev` 路徑），掛在 `/var/lib/rustptt-locations` |
 | `--format-new-disk` | 允許格式化 `--data-disk`（只限完全空白的硬碟） |
 | `--ota-key FILE` | 建立 CI 推送 APK 用的受限 SSH 帳號（見〈更新 APK〉） |
-| `--no-ssh-hardening` | 不加入「只允許金鑰登入」的 sshd 設定（若先前已安裝則移除） |
 
 再執行一次 `install.sh` 就是升級：執行檔與 unit 檔會更新並重新啟動，設定檔、狀態、硬碟與 OTA 設定都保留。
 
-安裝時，只有當 `install.sh` 是在 sshd 日誌確認「以公鑰登入 root」的 ssh 連線中執行（`deploy.sh` 就是如此，這次登入證明金鑰可用），才會寫入 `/etc/ssh/sshd_config.d/10-rustptt.conf` 關閉 ssh 密碼登入。**安裝前請先確認手機（或你平常用的裝置）的金鑰已在 root 的 `authorized_keys` 內**；安裝輸出會列出本次登入用的金鑰及 `authorized_keys` 內的金鑰指紋。從雲端網頁主控台、`docker exec`、`sudo` 或密碼登入執行時不會動 sshd（既有設定原樣保留），只印出目前的 sshd 設定與啟用方法。已開著的 ssh 連線不受影響。要保留密碼登入請加 `--no-ssh-hardening`。
+VPS 請在阿里雲建立 ECS 時選擇「金鑰對」登入（ssh 密碼登入因此保持關閉）。`install.sh` 不會修改 sshd 設定，只在 `sshd -T` 顯示密碼登入開啟時印出 `WARNING`。
 
 ```bash
 systemctl status rustptt-server

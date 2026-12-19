@@ -103,17 +103,9 @@ tar -cf - latest.apk latest.json | ssh -i ota_key -p 22 rustptt-ota@VPS_IP updat
 
 The server notices a new APK within 30 s and logs `ota: offering <version_name> (<size> bytes)`.
 
-A VPS already has ssh open to the internet, so `install.sh` makes sshd key-only: it writes
-`/etc/ssh/sshd_config.d/10-rustptt.conf` (`PasswordAuthentication no`,
-`KbdInteractiveAuthentication no`, `PermitRootLogin prohibit-password`), but only when it runs
-in an ssh session that sshd's own log shows was accepted with a public key for root, as
-`deploy.sh` does. That login proves the key works. Run any other way (web console,
-`docker exec`, `sudo`, a password login), it leaves the ssh configuration as it is, existing
-drop-in included, and prints the current sshd settings and how to enable it. The drop-in is
-checked with `sshd -t` and applied with a reload, so open sessions survive; the output names
-the key this session used and lists the fingerprints in root's `authorized_keys`. If another
-sshd file overrides the settings, the installer names it. Pass `--no-ssh-hardening` to skip
-this (re-running with it removes the drop-in).
+A VPS already has ssh open to the internet: create the Aliyun ECS with a key pair, which keeps
+ssh password login off. `install.sh` never changes the sshd configuration; it only prints a
+`WARNING` when `sshd -T` reports `passwordauthentication yes`.
 
 CI secrets: `OTA_SSH_KEY` (the private key), `OTA_TARGETS` (one `host:port` per line) and
 `OTA_KNOWN_HOSTS` (the server's host key, from `ssh-keyscan -p PORT -t ed25519 HOST`; for a
