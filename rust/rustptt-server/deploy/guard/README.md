@@ -31,7 +31,7 @@ TELEGRAM_CHAT_ID=change-me
 ```
 
 阿里雲金鑰只透過這兩個環境變數交給 `aliyun` CLI，不使用 profile 或設定檔；地區由站點設定的 `region` 決定。
-建議用只有 ECS／VPC（EIP）權限的 RAM 子帳號金鑰。
+這裡用的是主帳號 AccessKey（使用者的決定）；`.env` 務必 `chmod 600`。
 
 ## 2. 站點設定 `sites/japan.conf`
 
@@ -55,6 +55,8 @@ cd /vol2/1000/docker/rustptt-guard
 mkdir -p data/japan
 ( umask 077 && ssh root@<測試機IP> 'cat /var/lib/rustptt-server/rustptt-server.json' > data/japan/state-seed.json )
 chmod 600 data/japan/state-seed.json
+chown -R 1000:1000 data      # 用 root／sudo 建的檔案，容器（uid 1000）讀寫不到
+ls -ln data/japan/state-seed.json   # 應顯示 -rw------- 1000 1000
 ```
 
 ## 3.5 確認能拉取映像
@@ -86,7 +88,12 @@ docker compose run --rm rustptt-guard resume japan  # 恢復看守
 
 - `watch` 只負責「重建」；必須先成功 `up` 過一次（記錄了已部署的實例），否則回報 `not-set-up` 而不動作。
 - 沒有在環境變數設定阿里雲金鑰時，`status` 也會以 1 結束（和其他指令一樣需要 `.env`）。
-- `up` 缺少 `data/japan/state-seed.json` 會直接停下來。
+- `up` 缺少 `data/japan/state-seed.json` 會直接停下來；站點已 `pause` 時 `up` 也會拒絕執行（先 `resume`）。
+- 對已在運作的站點再跑一次 `up`，會重新匯入身分種子並重啟伺服器：之後新增的頻道、註冊會遺失。
+- `up`、`redeploy` 與看守不會同時處理同一個站點：看守正在處理時，指令會等它這一輪結束（最多 10 分鐘，逾時以 1 結束）。
+  看守剛建好新實例、還沒部署完時，`redeploy` 會拒絕執行，等看守部署完再試。
+- 第一次 `up` 會把當時符合 `image_name_pattern` 的映像記在 `data/japan/state.json`，之後每次重建都用同一個映像
+  （該映像下架時才重新查一次）。
 - 容器有 healthcheck：`data/heartbeat` 3 分鐘內沒更新就是 unhealthy（啟動後 5 分鐘內不算，因為第一輪可能卡在長時間部署）。單輪超過 3 分鐘（重建或 `redeploy`）也可能短暫顯示 unhealthy，不影響運作，也不會觸發重啟。
 - 阿里雲 API 暫時出錯、被限流時，那一輪不做任何動作（只有「明確回報沒有實例」才算實例不見）。
 
@@ -99,11 +106,15 @@ docker compose run --rm rustptt-guard pause japan
 ```
 
 否則看守會把刪掉的實例當成被回收，2 輪後自動重建一台。暫停後，看守完全不會動該站點。
-要再次使用時 `resume`（或重新 `up`）。
+只有 `resume` 會解除暫停；`up` 不會（站點暫停時 `up` 直接拒絕）。要再次使用時：
+
+- 只暫停、資源沒刪：`resume japan` 即可。
+- 資源已釋放：先 `resume japan`，再 `up japan`。
 
 ## 6. 按量付費之後換回搶佔式
 
-重建時看守會先依 `spot_types` 依序嘗試搶佔式，全部無庫存才改開按量付費（`payg_types`），並發 Telegram 通知。
+重建時看守會先依 `spot_types` 依序嘗試搶佔式（某個機型沒庫存或在該可用區不能開，就換下一個），全部失敗才改開按量付費
+（`payg_types`），並發 Telegram 通知；按量付費也全部失敗就發「重建失敗」，下一輪再試。
 按量付費實例開著時，看守視為正常（`ok`），**不會**自己換回搶佔式。要手動換回：
 
 1. `docker compose run --rm rustptt-guard pause japan`
