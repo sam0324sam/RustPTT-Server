@@ -379,3 +379,118 @@ async fn crypt_resync_request_and_client_nonce() {
     assert!(a.udp_ping(7).await);
     srv.shutdown.cancel();
 }
+
+const BANNED_REASON: &str = "登入失敗次數過多，請 10 分鐘後再試";
+
+fn password_config(dir: &std::path::Path) -> rustptt_server::Config {
+    let mut cfg = test_config(dir);
+    cfg.server_password = Some("pw".into());
+    cfg
+}
+
+async fn try_login(addr: std::net::SocketAddr, name: &str, password: &str) -> Result<TestClient, mp::Reject> {
+    let mut c = connect_tls(addr, &Identity::new()).await;
+    c.login(name, password).await.map(|_| c)
+}
+
+async fn fail_logins(addr: std::net::SocketAddr, name: &str, n: usize, expect: mp::reject::RejectType) {
+    for i in 0..n {
+        let rej = try_login(addr, name, "bad").await.err().unwrap_or_else(|| panic!("login {i} must fail"));
+        assert_eq!(rej.r#type, Some(expect as i32), "login {i}");
+    }
+}
+
+fn assert_banned(rej: mp::Reject) {
+    assert_eq!(rej.r#type, Some(mp::reject::RejectType::None as i32));
+    assert_eq!(rej.reason.as_deref(), Some(BANNED_REASON));
+}
+
+#[tokio::test]
+async fn ten_wrong_passwords_ban_the_ip_even_for_the_right_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(password_config(dir.path())).await;
+    fail_logins(srv.addr, "Alice", 10, mp::reject::RejectType::WrongServerPw).await;
+    assert_banned(try_login(srv.addr, "Alice", "pw").await.err().expect("banned"));
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn wrong_superuser_passwords_count_toward_the_ban() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    fail_logins(srv.addr, "SuperUser", 10, mp::reject::RejectType::WrongUserPw).await;
+    assert_banned(try_login(srv.addr, "SuperUser", SU_PASSWORD).await.err().expect("banned"));
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn ban_expires_after_auth_ban() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = password_config(dir.path());
+    cfg.auth_ban = Duration::from_secs(1);
+    let srv = start(cfg).await;
+    fail_logins(srv.addr, "Alice", 10, mp::reject::RejectType::WrongServerPw).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(try_login(srv.addr, "Alice", "pw").await.is_ok());
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn successful_logins_do_not_count_toward_the_ban() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(password_config(dir.path())).await;
+    let mut ok = Vec::new();
+    for i in 0..10 {
+        ok.push(try_login(srv.addr, &format!("User{i}"), "pw").await.expect("login ok"));
+    }
+    fail_logins(srv.addr, "Alice", 4, mp::reject::RejectType::WrongServerPw).await;
+    assert!(try_login(srv.addr, "Alice", "pw").await.is_ok());
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn twenty_sequential_logins_from_one_ip_all_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut clients = Vec::new();
+    for i in 0..20 {
+        clients.push(logged_in(srv.addr, &format!("Radio{i}")).await);
+    }
+    for (i, c) in clients.iter_mut().enumerate() {
+        c.send(MsgType::Ping, &mp::Ping { timestamp: Some(i as u64), ..Default::default() }).await;
+        let pong: mp::Ping = c.expect_msg(MsgType::Ping).await;
+        assert_eq!(pong.timestamp, Some(i as u64), "client {i} still connected");
+    }
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn ninth_pending_connection_from_one_ip_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut raw = Vec::new();
+    for _ in 0..8 {
+        raw.push(tokio::net::TcpStream::connect(srv.addr).await.unwrap());
+    }
+    assert!(try_connect_tls(srv.addr, &Identity::new()).await.is_none());
+    drop(raw.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut c = try_connect_tls(srv.addr, &Identity::new()).await.expect("a slot was freed");
+    c.login("Alice", "").await.expect("login ok");
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn superuser_login_works_while_others_are_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(password_config(dir.path())).await;
+    let mut a = try_login(srv.addr, "Alice", "pw").await.expect("login ok");
+    let mut b = try_login(srv.addr, "Bob", "pw").await.expect("login ok");
+    a.expect(MsgType::UserState).await; // Bob joined
+    let su = superuser(srv.addr).await; // no server password needed
+    for c in [&mut a, &mut b] {
+        let st: mp::UserState = c.expect_msg(MsgType::UserState).await;
+        assert_eq!((st.session, st.name.as_deref()), (Some(su.session), Some("SuperUser")));
+    }
+    srv.shutdown.cancel();
+}

@@ -87,23 +87,35 @@ pub struct TestClient {
     pub login: Vec<(MsgType, Bytes)>,
 }
 
-pub async fn connect_tls(addr: SocketAddr, id: &Identity) -> TestClient {
+fn client_config(id: &Identity) -> rustls::ClientConfig {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+    rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyServerCert))
         .with_client_auth_cert(vec![id.cert.clone()], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key.clone())))
-        .unwrap();
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
-        .connect(ServerName::try_from("localhost").unwrap(), tcp)
-        .await
-        .unwrap();
+        .unwrap()
+}
+
+pub async fn connect_tls(addr: SocketAddr, id: &Identity) -> TestClient {
+    try_connect_tls(addr, id).await.expect("TLS connection")
+}
+
+/// Like `connect_tls`, but None when the server drops the connection before or during the
+/// TLS handshake (or it does not finish within the wait time).
+pub async fn try_connect_tls(addr: SocketAddr, id: &Identity) -> Option<TestClient> {
+    let connect = async {
+        let tcp = TcpStream::connect(addr).await.ok()?;
+        tokio_rustls::TlsConnector::from(Arc::new(client_config(id)))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .ok()
+    };
+    let tls = tokio::time::timeout(WAIT, connect).await.ok().flatten()?;
     let (rd, wr) = tokio::io::split(tls);
-    TestClient { rd, wr, server_addr: addr, session: 0, permissions: 0, crypt: None, udp: None, login: vec![] }
+    Some(TestClient { rd, wr, server_addr: addr, session: 0, permissions: 0, crypt: None, udp: None, login: vec![] })
 }
 
 impl TestClient {

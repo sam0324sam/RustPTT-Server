@@ -26,6 +26,7 @@
 | 管理方式 | 桌面版用戶端、ICE／gRPC、設定檔 | 用手機（RustPTT App）以 `SuperUser` 登入管理；沒有 ICE／gRPC 或其他管理介面 |
 | 語音處理 | 只轉發 | 每位發話者經 **DPDFNet 降噪**後重新編碼再轉發（見〈伺服器端降噪〉） |
 | 閒置逾時 `timeout` | 預設 30 秒 | 預設 **600 秒**（最小 30）；未登入的連線 10 秒後斷線 |
+| 登入失敗封鎖 | `autoban*` 可調（預設 120 秒內 10 次失敗封鎖 300 秒） | **固定不可調**：同一 IP 在 10 分鐘內登入失敗 10 次（伺服器密碼或 SuperUser 密碼錯誤），封鎖該 IP 5 分鐘（連正確密碼也拒絕）；成功登入不計入。同一 IP 最多 8 條未登入的連線。SuperUser 仍不需要伺服器密碼 |
 | 探測連線 | 未登入連線的 Ping 被忽略 | 帶 `rustptt_probe` 的 Ping 可保持一條**不登入**的探測連線，回覆中附上伺服器的 `timeout` |
 | 4G 待機喚醒 | — | 收到任何驗證過的 UDP 封包就把該使用者的下行語音切回 UDP；改送 TCP 語音則切回 TCP |
 | 定位 | — | 定位點與裝置狀態跟著心跳 Ping 上傳；手機開地圖時訂閱即時更新 |
@@ -265,12 +266,14 @@ docker compose up -d
 | `RUSTPTT_DENOISE_WORKERS` | `0` | 降噪執行緒數；0 = CPU 核心數（限 2–16），最多 32 |
 | `RUSTPTT_LOG` | `info` | log 層級（`tracing` 的 filter 語法，例如 `debug`） |
 
-**會被忽略**（啟動時記一行 log，不會報錯）：`AUTOBANATTEMPTS`、`AUTOBANTIMEFRAME`、`AUTOBANTIME`、`REMEMBERCHANNEL`、`BONJOUR`、
+**會被忽略**（啟動時記一行 log，不會報錯）：`AUTOBANATTEMPTS`、`AUTOBANTIMEFRAME`、`AUTOBANTIME`（改由下方固定的登入失敗封鎖取代）、`REMEMBERCHANNEL`、`BONJOUR`、
 `LISTENERSPERCHANNEL`、`LISTENERSPERUSER`、`DATABASE`、`ICE`、`REGISTERNAME`、`REGISTERPASSWORD`、`REGISTERURL`、`REGISTERHOSTNAME`、
 `MESSAGELIMIT`、`MESSAGEBURST`、`OPUSTHRESHOLD`、`CERTREQUIRED`、`SENDVERSION`、`SUGGESTVERSION`、`SUGGESTPOSITIONAL`、
 `SUGGESTPUSHTOTALK`、`LOGDAYS`、`DEFAULTCHANNEL`、`USERNAME`、`CHANNELNAME`。其他不認得的 `MUMBLE_CONFIG_*` 會記一行警告。
 
-固定不可調：登入前 10 秒逾時、探測連線上限（64／每 IP 4）、`LOCATE_NOW` 60 秒冷卻、日誌與定位的各項上限。
+固定不可調：登入前 10 秒逾時、探測連線上限（64／每 IP 4）、
+登入失敗封鎖（同一 IP 10 分鐘內失敗 10 次即封鎖 5 分鐘，成功登入不計入；SuperUser 仍不需要伺服器密碼）、
+每 IP 最多 8 條未登入的連線（TLS 交握中或尚未登入；登入成功或成為探測連線後就不佔名額）、`LOCATE_NOW` 60 秒冷卻、日誌與定位的各項上限。
 
 ### 資料目錄
 

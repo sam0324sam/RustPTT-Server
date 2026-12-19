@@ -2,12 +2,13 @@
 
 use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
+use crate::guard::{ip_key, AuthThrottle, PreAuthGuard, PreAuthLimiter, AUTH_THROTTLE_MAX_IPS};
 use crate::loc_io::{LocDir, LocWriter};
 use crate::location::LocationStore;
 use crate::logs::{self, RateLimiter};
 use crate::ota::{self, OtaStore};
 use crate::proto::{frame, mp, perm, tunnel_frame, MsgType};
-use crate::state::{ChannelRecord, PasswordHash, State, Store};
+use crate::state::{constant_time_eq, ChannelRecord, PasswordHash, State, Store};
 use crate::voice;
 use bytes::Bytes;
 use prost::Message;
@@ -28,6 +29,12 @@ const MAX_TEXT_LEN: usize = 5000;
 const MAX_NAME_LEN: usize = 100;
 /// Sent to a session replaced by a newer login with the same name (shown on the kicked device).
 const REPLACED_REASON: &str = "此名稱已在其他裝置登入";
+/// Sent (as `RejectType::None`) to logins from an address banned for failed logins.
+const BANNED_REASON: &str = "登入失敗次數過多，請 10 分鐘後再試";
+/// Concurrent SuperUser password checks (PBKDF2 on the blocking pool).
+pub(crate) const SU_VERIFY_PERMITS: usize = 1;
+/// Rate-limited warnings log at most one line per this interval, with a suppressed count.
+pub(crate) const LOG_GATE_EVERY: Duration = Duration::from_secs(60);
 /// At most one location `UPDATE` per member per this interval; more are merged and sent later.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 /// Each `SNAPSHOT` batch encodes to at most this many bytes.
@@ -62,6 +69,8 @@ pub struct Client {
     pub udp_active: AtomicBool,
     pub connected_at: Instant,
     last_activity_ms: AtomicU64,
+    /// This connection's per-IP pre-auth slot, held until it authenticates or becomes a probe.
+    preauth: Mutex<Option<PreAuthGuard>>,
 }
 
 impl Client {
@@ -80,7 +89,14 @@ impl Client {
             udp_active: AtomicBool::new(false),
             connected_at: now,
             last_activity_ms: AtomicU64::new(now.duration_since(epoch).as_millis() as u64),
+            preauth: Mutex::new(None),
         }
+    }
+
+    /// Frees the per-IP pre-auth slot (the connection left `Pending`, or is closing).
+    pub fn release_preauth(&self) {
+        let guard = self.preauth.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(guard);
     }
 
     /// Queues a control frame; a client whose queue is full is disconnected.
@@ -304,6 +320,9 @@ pub enum Flow {
     Continue,
     /// Close the connection (after flushing anything already queued).
     Close(&'static str),
+    /// A pending connection sent `Authenticate`: the connection task awaits
+    /// `Server::authenticate` (which may wait for the SuperUser password check).
+    Authenticate(Box<mp::Authenticate>),
 }
 
 /// Sends a relayed voice packet to one receiver: encrypted UDP if its UDP path is active,
@@ -345,6 +364,12 @@ pub struct Server {
     pending_updates: Mutex<PendingUpdates>,
     /// When the last accepted `LOCATE_NOW` went out (one server-wide cooldown).
     last_locate_now: Mutex<Option<Instant>>,
+    /// Per-IP-key slots for connections that have not authenticated yet (taken at accept).
+    pub(crate) preauth: Arc<PreAuthLimiter>,
+    /// Failed logins per IP key and the resulting bans. Never held together with world.
+    auth_throttle: Mutex<AuthThrottle>,
+    /// Bounds concurrent SuperUser PBKDF2 checks (run on the blocking pool).
+    su_verify: Arc<Semaphore>,
     /// Set once at startup when server-side denoising is built in, enabled and its model loaded.
     #[cfg(feature = "denoise")]
     pub(crate) denoise: Option<crate::denoise::DenoisePool>,
@@ -365,6 +390,9 @@ impl Server {
         let locations = Arc::new(Mutex::new(LocationStore::new()));
         let loc_writer = LocWriter::spawn(loc_dir, locations.clone());
         let ota_dir = cfg.ota_dir.clone();
+        let preauth = PreAuthLimiter::new(cfg.max_preauth_per_ip);
+        let auth_throttle =
+            AuthThrottle::new(cfg.auth_fail_limit, cfg.auth_fail_window, cfg.auth_ban, AUTH_THROTTLE_MAX_IPS);
         Ok(Self {
             cfg,
             epoch: Instant::now(),
@@ -382,6 +410,9 @@ impl Server {
             log_total: Arc::new(AtomicU64::new(0)),
             pending_updates: Mutex::new(PendingUpdates::default()),
             last_locate_now: Mutex::new(None),
+            preauth,
+            auth_throttle: Mutex::new(auth_throttle),
+            su_verify: Arc::new(Semaphore::new(SU_VERIFY_PERMITS)),
             #[cfg(feature = "denoise")]
             denoise: None,
         })
@@ -394,6 +425,11 @@ impl Server {
 
     fn pending_updates(&self) -> MutexGuard<'_, PendingUpdates> {
         self.pending_updates.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The failed-login throttle. Never take world while holding it (or the reverse).
+    fn auth_throttle(&self) -> MutexGuard<'_, AuthThrottle> {
+        self.auth_throttle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Drops a speaker's denoise state (disconnected or replaced session).
@@ -415,15 +451,25 @@ impl Server {
         }
     }
 
-    /// Registers a new TLS connection; returns its client handle.
-    pub fn register(&self, peer: SocketAddr, cert_hash: String, tx: mpsc::Sender<Out>) -> Arc<Client> {
+    /// Registers a new TLS connection; returns its client handle. `preauth` is the connection's
+    /// pre-auth slot, released once it authenticates or becomes a probe.
+    pub fn register(
+        &self,
+        peer: SocketAddr,
+        cert_hash: String,
+        tx: mpsc::Sender<Out>,
+        preauth: Option<PreAuthGuard>,
+    ) -> Arc<Client> {
+        let mut client = Client::new(0, peer, cert_hash, tx, self.epoch);
+        *client.preauth.get_mut().unwrap_or_else(PoisonError::into_inner) = preauth;
         let mut w = self.world.lock().unwrap();
         let mut session = w.next_session;
         while session == 0 || w.conns.contains_key(&session) {
             session = session.wrapping_add(1);
         }
         w.next_session = session.wrapping_add(1);
-        let client = Arc::new(Client::new(session, peer, cert_hash, tx, self.epoch));
+        client.session = session;
+        let client = Arc::new(client);
         w.conns.insert(session, Conn { client: client.clone(), phase: Phase::Pending });
         client
     }
@@ -477,7 +523,8 @@ impl Server {
         )
     }
 
-    /// Handles one control message from `client`.
+    /// Handles one control message from `client`. A pending connection's `Authenticate` is
+    /// returned as `Flow::Authenticate` for the caller to await `authenticate` on.
     pub fn handle(&self, client: &Arc<Client>, ty: u16, body: &[u8]) -> Flow {
         client.touch(self.epoch);
         let Some(ty) = MsgType::from_u16(ty) else { return Flow::Continue };
@@ -493,7 +540,7 @@ impl Server {
         match (phase, ty) {
             (0, MsgType::Version) => Flow::Continue,
             (0, MsgType::Authenticate) => match mp::Authenticate::decode(body) {
-                Ok(m) => self.authenticate(client, m),
+                Ok(m) => Flow::Authenticate(Box::new(m)),
                 Err(_) => Flow::Close("bad Authenticate"),
             },
             (0 | 1, MsgType::Ping) => match mp::Ping::decode(body) {
@@ -522,6 +569,7 @@ impl Server {
             if let Some(c) = w.conns.get_mut(&client.session) {
                 c.phase = Phase::Probe;
             }
+            client.release_preauth(); // probes are limited by max_probes_per_ip instead
             info!(session = client.session, peer = %client.peer, "keepalive probe connection");
         }
         client.send(frame(
@@ -536,29 +584,75 @@ impl Server {
         Flow::Continue
     }
 
-    fn authenticate(&self, client: &Arc<Client>, m: mp::Authenticate) -> Flow {
+    /// Checks a pending connection's login. The password checks run without `world`; the
+    /// SuperUser PBKDF2 runs on the blocking pool behind `su_verify`. Failed logins count toward
+    /// a per-IP ban; successful ones never do.
+    pub async fn authenticate(self: &Arc<Self>, client: &Arc<Client>, m: mp::Authenticate) -> Flow {
         use mp::reject::RejectType;
         let name = m.username().trim().to_string();
-        let password = m.password();
         if !valid_name(&name) {
             client.send(reject(RejectType::InvalidUsername, "Invalid username"));
             return Flow::Close("invalid username");
         }
-        let is_su = name.eq_ignore_ascii_case(SUPERUSER_NAME);
-
-        let mut w = self.world.lock().unwrap();
-        if is_su {
-            let ok = w.state.superuser.as_ref().is_some_and(|h| h.verify(password));
-            if !ok {
-                client.send(reject(RejectType::WrongUserPw, "Wrong certificate or password for existing user"));
-                return Flow::Close("wrong SuperUser password");
-            }
-        } else if let Some(sp) = &self.cfg.server_password {
-            if password != sp {
-                client.send(reject(RejectType::WrongServerPw, "Invalid server password"));
-                return Flow::Close("wrong server password");
-            }
+        let key = ip_key(client.peer.ip());
+        if self.auth_throttle().is_banned(key, Instant::now()) {
+            debug!(peer = %client.peer, "auth refused: address banned after failed logins");
+            client.send(reject(RejectType::None, BANNED_REASON));
+            return Flow::Close("auth throttled");
         }
+        let is_su = name.eq_ignore_ascii_case(SUPERUSER_NAME);
+        let ok = if is_su {
+            // Clone the hash under a short world lock; never verify while holding it.
+            let hash = self.world.lock().unwrap().state.superuser.clone();
+            match hash {
+                Some(hash) => self.verify_superuser(hash, m.password().to_owned()).await,
+                None => false,
+            }
+        } else {
+            self.cfg.server_password.as_ref().is_none_or(|sp| constant_time_eq(m.password().as_bytes(), sp.as_bytes()))
+        };
+        if !ok {
+            if self.auth_throttle().record_failure(key, Instant::now()) {
+                warn!(
+                    ip = %key,
+                    failures = self.cfg.auth_fail_limit,
+                    ban_s = self.cfg.auth_ban.as_secs(),
+                    "auth: too many failed logins; refusing this address"
+                );
+            }
+            return if is_su {
+                client.send(reject(RejectType::WrongUserPw, "Wrong certificate or password for existing user"));
+                Flow::Close("wrong SuperUser password")
+            } else {
+                client.send(reject(RejectType::WrongServerPw, "Invalid server password"));
+                Flow::Close("wrong server password")
+            };
+        }
+        self.finish_auth(client, name, is_su, m.rustptt_role())
+    }
+
+    /// Verifies the SuperUser password on the blocking pool, one check at a time. The permit
+    /// moves into the blocking task, so an abandoned login cannot start a second PBKDF2 early.
+    async fn verify_superuser(&self, hash: PasswordHash, password: String) -> bool {
+        let Ok(permit) = self.su_verify.clone().acquire_owned().await else { return false };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash.verify(&password)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Admits an authenticated connection (synchronous, under `world`).
+    fn finish_auth(&self, client: &Arc<Client>, name: String, is_su: bool, role: u32) -> Flow {
+        use mp::reject::RejectType;
+        let mut w = self.world.lock().unwrap();
+        // The connection may have been dropped (timeout, shutdown) while the password was checked.
+        match w.conns.get(&client.session) {
+            Some(c) if Arc::ptr_eq(&c.client, client) => {}
+            _ => return Flow::Close("removed"),
+        }
+        client.release_preauth();
 
         // Same name already connected: the newer login wins, like commercial PoC radios. The
         // password was checked above, so this needs no client certificate (radios have none).
@@ -593,7 +687,7 @@ impl Server {
             channel: 0,
             self_mute: false,
             self_deaf: false,
-            role: m.rustptt_role(),
+            role,
             subscribed: false,
         };
         let perms = info.perms();

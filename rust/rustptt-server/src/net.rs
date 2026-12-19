@@ -1,14 +1,15 @@
 //! Sockets and per-connection tasks.
 
 use crate::config::Config;
+use crate::guard::{ip_key, LogGate, PreAuthGuard};
 use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
-use crate::server::{Flow, Out, Server, OUT_QUEUE};
+use crate::server::{Flow, Out, Server, LOG_GATE_EVERY, OUT_QUEUE};
 use crate::state::Store;
 use crate::tls;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -86,13 +87,28 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
         async move {
             let udp_task = tokio::spawn(udp_loop(server.clone(), udp, shutdown.clone()));
             let sweep_task = tokio::spawn(sweep_loop(server.clone(), shutdown.clone()));
+            let mut refused_log = LogGate::default();
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     accepted = tcp.accept() => match accepted {
                         Ok((stream, peer)) => {
+                            // Too many unauthenticated connections from this address: drop it
+                            // before the TLS handshake costs anything.
+                            let Some(preauth) = server.preauth.try_acquire(ip_key(peer.ip())) else {
+                                drop(stream);
+                                if let Some(suppressed) = refused_log.allow(Instant::now(), LOG_GATE_EVERY) {
+                                    warn!(
+                                        %peer,
+                                        limit = server.cfg.max_preauth_per_ip,
+                                        suppressed,
+                                        "too many unauthenticated connections from this address; refusing"
+                                    );
+                                }
+                                continue;
+                            };
                             let _ = stream.set_nodelay(true);
-                            tokio::spawn(connection(server.clone(), acceptor.clone(), stream, peer, shutdown.clone()));
+                            tokio::spawn(connection(server.clone(), acceptor.clone(), stream, peer, preauth, shutdown.clone()));
                         }
                         Err(e) => {
                             warn!("accept failed: {e}");
@@ -154,7 +170,14 @@ async fn sweep_loop(server: Arc<Server>, shutdown: CancellationToken) {
     }
 }
 
-async fn connection(server: Arc<Server>, acceptor: TlsAcceptor, stream: TcpStream, peer: SocketAddr, shutdown: CancellationToken) {
+async fn connection(
+    server: Arc<Server>,
+    acceptor: TlsAcceptor,
+    stream: TcpStream,
+    peer: SocketAddr,
+    preauth: PreAuthGuard,
+    shutdown: CancellationToken,
+) {
     let tls = match tokio::time::timeout(server.cfg.handshake_timeout, acceptor.accept(stream)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
@@ -175,7 +198,7 @@ async fn connection(server: Arc<Server>, acceptor: TlsAcceptor, stream: TcpStrea
         .unwrap_or_default();
 
     let (tx, mut rx) = mpsc::channel::<Out>(OUT_QUEUE);
-    let client = server.register(peer, cert_hash, tx);
+    let client = server.register(peer, cert_hash, tx, Some(preauth));
     let (mut rd, mut wr) = tokio::io::split(tls);
 
     let writer = tokio::spawn(async move {
@@ -219,11 +242,22 @@ async fn connection(server: Arc<Server>, acceptor: TlsAcceptor, stream: TcpStrea
             _ = client.cancel.cancelled() => break "disconnected by server",
             _ = shutdown.cancelled() => break "server shutting down",
             r = read => match r {
-                Ok((ty, body)) => {
-                    if let Flow::Close(why) = server.handle(&client, ty, &body) {
-                        break why;
+                Ok((ty, body)) => match server.handle(&client, ty, &body) {
+                    Flow::Continue => {}
+                    Flow::Close(why) => break why,
+                    // Awaited here, so a kick, timeout or shutdown still ends the connection
+                    // while it waits for the SuperUser password check.
+                    Flow::Authenticate(m) => {
+                        let flow = tokio::select! {
+                            _ = client.cancel.cancelled() => break "disconnected by server",
+                            _ = shutdown.cancelled() => break "server shutting down",
+                            flow = server.authenticate(&client, *m) => flow,
+                        };
+                        if let Flow::Close(why) = flow {
+                            break why;
+                        }
                     }
-                }
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break "closed by client",
                 Err(_) => break "connection error",
             }
@@ -231,6 +265,7 @@ async fn connection(server: Arc<Server>, acceptor: TlsAcceptor, stream: TcpStrea
     };
 
     server.unregister(&client, reason);
+    client.release_preauth();
     client.close();
     if tokio::time::timeout(Duration::from_secs(2), writer).await.is_err() {
         debug!(session = client.session, "writer did not finish in time");
