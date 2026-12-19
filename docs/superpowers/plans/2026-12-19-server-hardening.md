@@ -15,7 +15,7 @@
 1. **code C1** — `varint::decode` must not recurse per `0xF8`; at most one negation level, iterative, a second `0xF8` is rejected. → Task 1
 2. **code I1, ops I7** — SuperUser PBKDF2 off the `world` lock and off the async worker; SuperUser keeps not needing the server password (Mumble semantics; asserted today by `server_password_is_required_except_for_superuser`), so it is rate-limited instead; per-IP failed-auth ban; per-IP cap on pre-auth connections. → Tasks 3, 4
 3. **ops I6, I7** — nftables per-source rate limit on new TCP connections to the RustPTT port and to ssh; never touches established sessions. → Task 10
-4. **ops I6** — key-only sshd drop-in, only when keys already exist; `--no-ssh-hardening`; `sshd -t` before reload with rollback. → Task 11
+4. **ops I6** — ssh password login: install.sh only warns when it is on (ECS created with a key pair; ruling R11). → Task 11
 5. **code M1, ops I1** — `panic = "abort"`; systemd `Type=notify` + `WatchdogSec=30`; liveness proven by the world lock and a UDP-loop heartbeat. → Task 8
 6. **code I2, I3** — per-client control byte cap with disconnect; TCP voice bounded by depth and age, dropped voice never disconnects; writer ends promptly. → Tasks 5, 6
 7. **code I4** — info-level resync, path-switch, drop and 5-minute status logging, bounded volume. → Task 7
@@ -77,7 +77,7 @@
 ## Review Focus
 
 1. **Several radios behind one carrier CGNAT address.** A mass reconnect after a cell outage must get through. Neither the firewall (burst 60) nor the pre-auth cap (authenticated sessions free their slot) may stop it. One radio with a stale password bans the shared address for 5 minutes. That is the accepted trade-off, so the ban must be logged once, naming the address, and a successful login must never count toward the ban. Tests: Task 4 `twenty_sequential_logins_from_one_ip_all_succeed` and `successful_logins_do_not_count_toward_the_ban`.
-2. **An operator who logs in to ssh with a password from the phone** while root's `authorized_keys` holds only an unused cloud key pair. Hardening would lock them out of new sessions. install.sh must print the fingerprints of the keys that will still work and name `--no-ssh-hardening` before reloading sshd. Test: Task 11 sim check `install output lists the root key fingerprint`.
+2. **An operator who logs in to ssh with a password** — no longer applicable: install.sh never changes sshd (ruling R11), it only warns when password login is on.
 3. **Rolling back to a binary built before this plan.** That binary never sends `READY=1`, so under the new `Type=notify` unit it never becomes active. Rollback must restore the unit file that was installed with that binary. Test: Task 13 sim check `rollback restores the previous unit file`.
 4. **A phone whose map snapshot is larger than the 2 MiB control cap** (many members with full-day tracks), or which sends `SUBSCRIBE` repeatedly. It must get its snapshot and stay connected. Tests: Task 5 `bulk_frames_do_not_count_toward_control_cap` and `repeated_subscribe_keeps_the_phone_connected`.
 5. **A server with nobody talking for hours** must keep feeding the watchdog and must not be restarted for being idle. Test: Task 8 `watchdog_check_passes_on_an_idle_server`, and the sim check `no watchdog restart while idle`.
@@ -878,77 +878,18 @@ git commit -m "feat(rs-server): rate-limit new TCP connections per source to Rus
 
 ---
 
-### Task 11: Key-only sshd drop-in (ops I6)
+### Task 11: ssh password-login warning (ops I6) — reduced by user decision
 
-**Files:**
-- Modify:
-  - `rust/rustptt-server/deploy/vps/install.sh` (option parsing, help text lines 7-26, a new step after the firewall)
-  - `rust/rustptt-server/deploy/vps/test/run-vps-sim.sh`
-  - `README.md` (option table and paragraph)
-  - `rust/rustptt-server/deploy/vps/README.md`
+> Superseded design. Four fix rounds showed that an installer cannot reliably prove a key login works
+> before disabling passwords. User decision (2026-12-19): the Aliyun ECS is created with a key pair
+> (password login off from creation) and is managed only from the user's PC. Ruling R11:
 
-**Interfaces:**
-- Produces:
-  - `--no-ssh-hardening`: do not add the drop-in, and remove `/etc/ssh/sshd_config.d/10-rustptt.conf` if an earlier run installed it, then reload.
-  - The drop-in `/etc/ssh/sshd_config.d/10-rustptt.conf` (0644) holds exactly:
-
-```
-# Installed by RustPTT install.sh (remove this file or re-run with --no-ssh-hardening to undo)
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitRootLogin prohibit-password
-```
-
-- [ ] **Step 1: Write the failing sim checks**
-
-- Capture the fresh-install output with `| tee "$key_dir/install1.log"`.
-- Checks:
-
-```bash
-check "sshd key-only drop-in"   "test -f /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication no' && sshd -T | grep -qx 'kbdinteractiveauthentication no' && sshd -T | grep -Eqx 'permitrootlogin (prohibit-password|without-password)'"
-```
-
-- On the PC: check "install output lists the root key fingerprint" (`grep` the fingerprint from `ssh-keygen -lf "$key_dir/id.pub"` in `install1.log`).
-- New scenario `### ssh hardening: skipped without keys, opt-out removes`, run through `docker exec` against the newest `/root/rustptt-server-vps-*/` bundle:
-  1. Move `/root/.ssh/authorized_keys` aside, remove the drop-in, and run `./install.sh --server-password ci-test`.
-  2. Check "no drop-in without keys": the drop-in is absent and the output contains `WARNING` and `--no-ssh-hardening`.
-  3. Restore the keys and re-run with the keys present: the drop-in is back.
-  4. Re-run with `--no-ssh-hardening`. Check "opt-out removes the drop-in" and that ssh still works.
-
-- [ ] **Step 2: Run the sim and confirm the new checks fail**
-
-Run the deployment verification from Global Constraints.
-Expected: `FAIL sshd key-only drop-in` and the other new checks fail.
-
-- [ ] **Step 3: Implement in install.sh**
-
-1. Keys are present when `/root/.ssh/authorized_keys` has a non-comment, non-blank line. If `SUDO_USER` is set and is not root, that user's `~/.ssh/authorized_keys` also counts.
-2. Without keys: print a multi-line `WARNING:` naming the file to fill and `--no-ssh-hardening`, and change nothing.
-3. Check that `sshd_config` has `Include /etc/ssh/sshd_config.d/*.conf`. If not, warn and skip.
-4. With keys:
-   - keep a copy of any existing drop-in;
-   - write the new drop-in and run `sshd -t`;
-   - if `sshd -t` fails, restore the copy (or remove the file), warn, and continue;
-   - if it passes, print `ssh-keygen -lf` for each authorized key ("these keys can still log in"), then run `systemctl reload ssh || systemctl reload sshd`;
-   - if both reloads fail, warn that the change applies at the next sshd start.
-5. Afterwards compare `sshd -T` with the three values. If another file overrides them, warn and name it (`grep -l` in `sshd_config.d`).
-
-- [ ] **Step 4: Run the sim and confirm it passes**
-
-Run the deployment verification from Global Constraints.
-Expected: exit 0, no `FAIL`. Every later ssh step still works with key auth.
-
-- [ ] **Step 5: Update the docs**
-
-- README.md: add an option table row for `--no-ssh-hardening` and one paragraph: make sure the phone's key is in root's `authorized_keys` before installing.
-- deploy/vps/README.md: replace the "key-only is only documented" text with what install.sh now enforces.
-
-- [ ] **Step 6: Commit**
-
-```bash
-git add rust/rustptt-server/deploy/vps README.md
-git commit -m "feat(rs-server): install a key-only sshd drop-in when root already has keys"
-```
+- install.sh never changes the sshd configuration; there is no `--no-ssh-hardening` option.
+- After the firewall step it reads `sshd -T` → `passwordauthentication`: `no` → `ssh password login: off (ok)`;
+  `yes` → one `WARNING: ssh password login is ON: ...` line on stderr; anything else →
+  `ssh password login: unknown (sshd -T failed)`. Never fails the install.
+- Sim check "ssh password login only reported": the WARNING is printed and no `10-rustptt.conf` exists.
+- Docs: create the ECS with a key pair; the installer only warns.
 
 ---
 
