@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::guard::{ip_key, LogGate, PreAuthGuard};
 use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
-use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE};
+use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE, VOICE_MAX_AGE};
 use crate::state::Store;
 use crate::tls;
 use std::net::SocketAddr;
@@ -264,15 +264,23 @@ pub(crate) fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
         while let Some(out) = rx.recv().await {
             queue.dequeued(&out);
             let (f, permit) = match out {
-                Out::Frame(f) | Out::Voice(f) => (f, None),
-                Out::Bulk(f, permit) => (f, Some(permit)),
+                // Voice that waited this long is no use to the listener: skip it rather than
+                // delay everything behind it.
+                Out::Voice(_, queued_at) if queued_at.elapsed() > VOICE_MAX_AGE => {
+                    queue.count_voice_drop();
+                    (None, None)
+                }
+                Out::Frame(f) | Out::Voice(f, _) => (Some(f), None),
+                Out::Bulk(f, permit) => (Some(f), Some(permit)),
                 Out::Close => break,
             };
-            let written = wr.write_all(&f).await;
-            // A bulk frame's permit is released once it is written, which lets the next one in.
-            drop(permit);
-            if written.is_err() {
-                break;
+            if let Some(f) = f {
+                let written = wr.write_all(&f).await;
+                // A bulk frame's permit is released once it is written, which lets the next one in.
+                drop(permit);
+                if written.is_err() {
+                    break;
+                }
             }
             // Flush once the queue is drained, so bursts become one TLS write.
             if rx.is_empty() && wr.flush().await.is_err() {
@@ -315,6 +323,46 @@ mod tests {
         let mut rest = Vec::new();
         let n = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut rest)).await.unwrap().unwrap();
         assert!(n <= 1024);
+    }
+
+    #[tokio::test]
+    async fn writer_skips_voice_older_than_one_second() {
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let c = Client::new(1, "127.0.0.1:1".parse().unwrap(), String::new(), tx.clone(), Instant::now());
+        let q = c.queue();
+        let voice = Bytes::from_static(b"stale voice");
+        // Reserved as `send_voice` would, but enqueued two seconds ago.
+        assert!(q.reserve_voice(voice.len()));
+        let queued_at = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        tx.send(Out::Voice(voice, queued_at)).await.unwrap();
+        let writer = spawn_writer(ours, rx, q.clone());
+        c.send(Bytes::from_static(b"ctrl"));
+        c.close();
+        assert!(finish_writer(writer, Duration::from_secs(2)).await);
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"ctrl");
+        assert_eq!(q.voice_dropped(), 1);
+        // The stale frame's budget was released: a full budget fits again.
+        for _ in 0..crate::server::VOICE_QUEUE_MAX_FRAMES {
+            assert!(q.reserve_voice(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_writes_fresh_voice() {
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let c = Client::new(1, "127.0.0.1:1".parse().unwrap(), String::new(), tx, Instant::now());
+        let writer = spawn_writer(ours, rx, c.queue());
+        assert!(c.send_voice(Bytes::from_static(b"fresh")));
+        c.close();
+        assert!(finish_writer(writer, Duration::from_secs(2)).await);
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"fresh");
+        assert_eq!(c.queue().voice_dropped(), 0);
     }
 
     #[tokio::test]

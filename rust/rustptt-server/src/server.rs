@@ -44,7 +44,7 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 /// Each `SNAPSHOT` batch encodes to at most this many bytes.
 const SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
 /// Outgoing queue depth per client. Control messages that do not fit disconnect the client
-/// (it is not reading); voice that does not fit is dropped.
+/// (it is not reading); voice that does not fit, or is over the voice budget, is dropped.
 pub const OUT_QUEUE: usize = 1024;
 /// Control bytes (`Out::Frame`) that may wait in one client's queue. A client over this is not
 /// reading and is disconnected. Bulk frames (OTA, map snapshots) and voice are not counted.
@@ -57,11 +57,22 @@ pub const MAX_TEXT_TARGETS: usize = 256;
 /// Bulk frames (OTA data, map snapshots) that may sit in one client's queue at the same time.
 pub const BULK_PERMITS: usize = 2;
 
+/// TCP-tunnelled voice frames that may wait in one client's queue (about 500 ms of 20 ms Opus).
+/// More are dropped, so a slow link never builds a backlog of stale voice.
+pub const VOICE_QUEUE_MAX_FRAMES: usize = 25;
+/// TCP-tunnelled voice bytes that may wait in one client's queue; whichever budget fills first
+/// drops the frame.
+pub const VOICE_QUEUE_MAX_BYTES: usize = 64 * 1024;
+/// A queued voice frame older than this when the writer reaches it is skipped, not written.
+pub const VOICE_MAX_AGE: Duration = Duration::from_secs(1);
+
 pub enum Out {
     /// A control frame, counted toward `OUT_QUEUE_MAX_BYTES` until the writer takes it.
     Frame(Bytes),
-    /// A voice frame over the TCP tunnel; dropped when the queue is full, never counted.
-    Voice(Bytes),
+    /// A voice frame over the TCP tunnel and the time it was queued. Counted toward the voice
+    /// budget (`VOICE_QUEUE_MAX_FRAMES` / `VOICE_QUEUE_MAX_BYTES`) until the writer takes it,
+    /// never toward the control cap; skipped by the writer once older than `VOICE_MAX_AGE`.
+    Voice(Bytes, Instant),
     /// A bulk frame; the writer drops the permit once the frame is written.
     Bulk(Bytes, OwnedSemaphorePermit),
     Close,
@@ -71,6 +82,10 @@ pub enum Out {
 #[derive(Default)]
 pub struct OutQueue {
     ctrl: AtomicUsize,
+    /// Queued voice: frame count in the high 32 bits, bytes in the low 32 bits, so one
+    /// compare-and-swap checks both budgets.
+    voice: AtomicU64,
+    voice_dropped: AtomicU64,
 }
 
 impl OutQueue {
@@ -79,11 +94,56 @@ impl OutQueue {
         self.ctrl.load(Ordering::Acquire)
     }
 
+    /// Voice frames dropped so far: over budget or undeliverable when queued, or too old when
+    /// the writer reached them.
+    pub fn voice_dropped(&self) -> u64 {
+        self.voice_dropped.load(Ordering::Relaxed)
+    }
+
     /// The writer calls this for every item it receives, before writing it.
     pub(crate) fn dequeued(&self, out: &Out) {
-        if let Out::Frame(f) = out {
-            self.release(f.len());
+        match out {
+            Out::Frame(f) => self.release(f.len()),
+            Out::Voice(f, _) => self.release_voice(f.len()),
+            Out::Bulk(..) | Out::Close => {}
         }
+    }
+
+    /// Reserves one frame of `len` bytes against the voice budget; false if either budget
+    /// would be exceeded.
+    pub(crate) fn reserve_voice(&self, len: usize) -> bool {
+        let len = len as u64;
+        let mut cur = self.voice.load(Ordering::Acquire);
+        loop {
+            let (frames, bytes) = (cur >> 32, cur & u64::from(u32::MAX));
+            if frames + 1 > VOICE_QUEUE_MAX_FRAMES as u64 || bytes + len > VOICE_QUEUE_MAX_BYTES as u64 {
+                return false;
+            }
+            let next = ((frames + 1) << 32) | (bytes + len);
+            match self.voice.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_voice(&self, len: usize) {
+        let len = len as u64;
+        let mut cur = self.voice.load(Ordering::Acquire);
+        loop {
+            let (frames, bytes) = (cur >> 32, cur & u64::from(u32::MAX));
+            debug_assert!(frames >= 1 && bytes >= len, "voice released ({len} B) exceeds that queued ({frames}, {bytes} B)");
+            // Saturating, like the control count.
+            let next = (frames.saturating_sub(1) << 32) | bytes.saturating_sub(len);
+            match self.voice.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn count_voice_drop(&self) {
+        self.voice_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Adds `len` control bytes; returns the new total.
@@ -229,9 +289,20 @@ impl Client {
         }
     }
 
-    /// Queues a voice frame over TCP; dropped if the queue is full.
-    pub fn send_voice(&self, frame: Bytes) {
-        let _ = self.tx.try_send(Out::Voice(frame));
+    /// Queues a voice frame over TCP. True if it was queued; false if it was dropped because
+    /// the voice budget is used up, the queue is full or the connection is gone. Voice never
+    /// disconnects a client.
+    pub fn send_voice(&self, frame: Bytes) -> bool {
+        let len = frame.len();
+        // Reserved before the send: the writer may take the frame (and release it) at once.
+        if self.queue.reserve_voice(len) {
+            if self.tx.try_send(Out::Voice(frame, Instant::now())).is_ok() {
+                return true;
+            }
+            self.queue.release_voice(len);
+        }
+        self.queue.count_voice_drop();
+        false
     }
 
     pub fn close(&self) {
@@ -1744,6 +1815,76 @@ mod tests {
         let out = rx.recv().await.unwrap();
         c.queue().dequeued(&out);
         assert_eq!(c.queue().ctrl_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn voice_beyond_frame_budget_is_dropped_without_disconnect() {
+        let (c, mut rx) = client(1024);
+        for _ in 0..30 {
+            c.send_voice(Bytes::from_static(&[0u8; 100]));
+        }
+        let mut n = 0;
+        while let Ok(Out::Voice(..)) = rx.try_recv() {
+            n += 1;
+        }
+        assert_eq!((n, c.queue().voice_dropped(), c.cancel.is_cancelled()), (25, 5, false));
+    }
+
+    #[tokio::test]
+    async fn voice_beyond_byte_budget_is_dropped() {
+        let (c, mut rx) = client(1024);
+        let frame = Bytes::from(vec![0u8; 30 * 1024]);
+        assert!(c.send_voice(frame.clone()));
+        assert!(c.send_voice(frame.clone()));
+        assert!(!c.send_voice(frame), "a third 30 KiB frame exceeds the 64 KiB voice budget");
+        let mut n = 0;
+        while let Ok(Out::Voice(..)) = rx.try_recv() {
+            n += 1;
+        }
+        assert_eq!((n, c.queue().voice_dropped(), c.cancel.is_cancelled()), (2, 1, false));
+    }
+
+    #[tokio::test]
+    async fn voice_budget_is_released_when_the_writer_takes_a_frame() {
+        let (c, mut rx) = client(1024);
+        for _ in 0..VOICE_QUEUE_MAX_FRAMES {
+            assert!(c.send_voice(Bytes::from_static(&[0u8; 100])));
+        }
+        assert!(!c.send_voice(Bytes::from_static(&[0u8; 100])));
+        let out = rx.recv().await.unwrap();
+        c.queue().dequeued(&out);
+        assert!(c.send_voice(Bytes::from_static(&[0u8; 100])), "one frame taken frees one slot");
+        assert_eq!(c.queue().voice_dropped(), 1);
+    }
+
+    #[tokio::test]
+    async fn voice_to_a_closed_connection_is_dropped_and_released() {
+        let (c, rx) = client(1024);
+        drop(rx);
+        for _ in 0..VOICE_QUEUE_MAX_FRAMES + 5 {
+            assert!(!c.send_voice(Bytes::from_static(&[0u8; 100])));
+        }
+        assert_eq!(c.queue().voice_dropped(), VOICE_QUEUE_MAX_FRAMES as u64 + 5);
+        assert!(!c.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn queued_voice_never_causes_a_control_disconnect() {
+        let (c, mut rx) = client(26);
+        for _ in 0..40 {
+            c.send_voice(Bytes::from_static(&[0u8; 100]));
+        }
+        let control = Bytes::from_static(b"control frame");
+        c.send(control.clone());
+        assert!(!c.cancel.is_cancelled());
+        let mut found = false;
+        while let Ok(out) = rx.try_recv() {
+            if let Out::Frame(f) = out {
+                found |= f == control;
+            }
+        }
+        assert!(found, "the control frame must be queued behind the voice");
+        assert_eq!(c.queue().voice_dropped(), 15);
     }
 
     #[tokio::test]
