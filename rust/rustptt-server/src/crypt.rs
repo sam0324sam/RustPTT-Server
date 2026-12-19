@@ -179,7 +179,7 @@ impl CryptState {
             key,
             encrypt_iv,
             decrypt_iv,
-            history: [0; 256],
+            history: [decrypt_iv[1].wrapping_sub(1); 256],
             stats: Stats::default(),
             last_good: now,
             last_request: now,
@@ -367,5 +367,20 @@ mod tests {
             let pkt = client.encrypt(&i.to_le_bytes());
             assert_eq!(server.decrypt(&pkt).unwrap(), i.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn first_out_of_order_packet_after_key_setup_is_not_a_replay() {
+        let key = [7u8; 16];
+        let mut dec = [0u8; 16];
+        dec[0] = 5; // decrypt_iv[1] == 0, the value an all-zero history would match
+        let enc = [9u8; 16];
+        let mut server = CryptState::with_keys(key, enc, dec);
+        let mut client = CryptState::with_keys(key, dec, enc);
+        let p1 = client.encrypt(b"one"); // iv byte 6
+        let p2 = client.encrypt(b"two"); // iv byte 7, arrives first
+        assert_eq!(server.decrypt(&p2).unwrap(), b"two");
+        assert_eq!(server.decrypt(&p1).unwrap(), b"one"); // late, still accepted
+        assert!(server.decrypt(&p2).is_err()); // a real replay is still caught
     }
 }
