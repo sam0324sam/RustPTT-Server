@@ -220,12 +220,26 @@ sleep 2
 # Runs install.sh from the newest bundle directory inside the container (docker exec, so it
 # works whatever the ssh settings are) and stores the output in /tmp/ssh-install.log.
 reinstall() { remote_docker "cd \$(ls -dt /root/rustptt-server-vps-*/ | head -n1) && ./install.sh $* >/tmp/ssh-install.log 2>&1"; }
-remote_docker "mv /root/.ssh/authorized_keys /root/authorized_keys.aside && rm -f /etc/ssh/sshd_config.d/10-rustptt.conf" || true
+# a) No usable key left while the drop-in from the earlier install is still there (not deleted
+# by hand): the installer must take it out again and say so.
+remote_docker "mv /root/.ssh/authorized_keys /root/authorized_keys.aside" || true
 reinstall --server-password ci-test || echo "info reinstall (no keys) failed"
 run_via=remote_docker run_checks <<'EOF'
-check "no drop-in without keys"     "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q WARNING /tmp/ssh-install.log && grep -q -- --no-ssh-hardening /tmp/ssh-install.log"
+check "stale drop-in removed without keys" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication yes' && grep -q WARNING /tmp/ssh-install.log && grep -q -- --no-ssh-hardening /tmp/ssh-install.log && grep -q 'password login is ON again' /tmp/ssh-install.log"
 EOF
-remote_docker "mv /root/authorized_keys.aside /root/.ssh/authorized_keys" || true
+# b) A file with only garbage lines holds no key.
+remote_docker "printf 'this is not a key\nssh-ed25519 AAAAnotbase64\n' >/root/.ssh/authorized_keys"
+reinstall --server-password ci-test || echo "info reinstall (garbage) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "garbage authorized_keys: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'not a valid ssh key' /tmp/ssh-install.log"
+EOF
+# c) A key that is limited to a forced command (cloud-init's "login as debian" key) cannot log in.
+remote_docker "sed 's/^/command=\"echo please login as debian\",no-pty /' /root/authorized_keys.aside >/root/.ssh/authorized_keys"
+reinstall --server-password ci-test || echo "info reinstall (command=) failed"
+run_via=remote_docker run_checks <<'EOF'
+check "command= key does not count: no drop-in" "! test -e /etc/ssh/sshd_config.d/10-rustptt.conf && grep -q 'forced command' /tmp/ssh-install.log"
+EOF
+remote_docker "mv -f /root/authorized_keys.aside /root/.ssh/authorized_keys" || true
 reinstall --server-password ci-test || echo "info reinstall (keys) failed"
 run_via=remote_docker run_checks <<'EOF'
 check "drop-in back with keys"      "test -f /etc/ssh/sshd_config.d/10-rustptt.conf && sshd -T | grep -qx 'passwordauthentication no' && grep -q 'can still log in' /tmp/ssh-install.log"

@@ -418,16 +418,34 @@ fi
 # with sshd -t first, and applied with a reload (existing sessions are kept).
 SSHD_DROPIN=/etc/ssh/sshd_config.d/10-rustptt.conf
 reload_sshd() { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; }
-key_files() {  # authorized_keys files that hold at least one real key
-  local f home
-  local files=(/root/.ssh/authorized_keys)
-  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-    home=$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)
-    [ -z "$home" ] || files+=("$home/.ssh/authorized_keys")
-  fi
-  for f in "${files[@]}"; do
-    if [ -f "$f" ] && grep -qvE '^[[:space:]]*(#|$)' "$f"; then echo "$f"; fi
-  done
+# Fills usable_keys with one line per key that can really log in as the account that is running
+# this install ($SUDO_USER, else root): ssh-keygen must accept the line, and a forced command=
+# (cloud-init's "please login as debian" key) disqualifies it. from= keys count and are shown
+# with their restriction. Lines that do not parse or are forced are reported.
+usable_keys=()
+collect_keys() {  # collect_keys FILE
+  local f=$1 line opts fp from tmp
+  [ -f "$f" ] || return 0
+  tmp=$(mktemp)
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    printf '%s\n' "$line" >"$tmp"
+    if ! fp=$(ssh-keygen -lf "$tmp" 2>/dev/null); then
+      echo "WARNING: ignoring a line in $f that is not a valid ssh key (starts: ${line:0:20})" >&2
+      continue
+    fi
+    opts=""
+    if ! [[ "$line" =~ ^(ssh-|ecdsa-|sk-) ]]; then
+      opts=$(sed -E 's/[[:space:]](ssh-|ecdsa-|sk-)[^[:space:]]*[[:space:]].*$//' <<<"$line")
+    fi
+    if grep -qiE '(^|,)command=' <<<"$opts"; then
+      echo "WARNING: not counting a key in $f that is limited to a forced command: ${fp%% (*}" >&2
+      continue
+    fi
+    from=$(grep -oiE 'from="[^"]*"' <<<"$opts" | head -n1 || true)
+    usable_keys+=("$fp${from:+  [only from: ${from#*=}]}")
+  done <"$f"
+  rm -f "$tmp"
 }
 if [ "$ssh_hardening" -eq 0 ]; then
   if [ -e "$SSHD_DROPIN" ]; then
@@ -439,11 +457,26 @@ elif ! command -v sshd >/dev/null; then
   echo "WARNING: sshd not found; skipping the key-only ssh drop-in." >&2
 else
   step "ssh hardening: key-only logins"
-  ak_files=$(key_files)
-  if [ -z "$ak_files" ]; then
-    echo "WARNING: no ssh key is authorized for root, so password logins stay ON." >&2
-    echo "WARNING: put your public key in /root/.ssh/authorized_keys and re-run install.sh to turn them off," >&2
+  ssh_acct=${SUDO_USER:-root}
+  ssh_home=$(getent passwd "$ssh_acct" | cut -d: -f6 || true)
+  ssh_ak=${ssh_home:-/root}/.ssh/authorized_keys
+  collect_keys "$ssh_ak"
+  if [ ${#usable_keys[@]} -eq 0 ]; then
+    echo "WARNING: no usable ssh key is authorized for $ssh_acct in $ssh_ak, so password logins stay ON." >&2
+    echo "WARNING: put your public key there and re-run install.sh to turn them off," >&2
     echo "WARNING: or pass --no-ssh-hardening to keep password logins on and silence this." >&2
+    if [ -e "$SSHD_DROPIN" ]; then
+      ssh_bak=$(mktemp); cp -p "$SSHD_DROPIN" "$ssh_bak"
+      rm -f "$SSHD_DROPIN"
+      if sshd -t 2>/dev/null; then
+        reload_sshd || echo "WARNING: could not reload sshd; the change applies at its next start." >&2
+        echo "WARNING: removed $SSHD_DROPIN from an earlier run: password login is ON again, because no usable key is left for $ssh_acct." >&2
+      else
+        cp -p "$ssh_bak" "$SSHD_DROPIN"
+        echo "WARNING: sshd -t failed without the drop-in; left $SSHD_DROPIN in place." >&2
+      fi
+      rm -f "$ssh_bak"
+    fi
   elif ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
     echo "WARNING: /etc/ssh/sshd_config does not include sshd_config.d/*.conf; skipping the key-only drop-in." >&2
   else
@@ -458,18 +491,16 @@ PermitRootLogin prohibit-password
 EOF
     chmod 0644 "$SSHD_DROPIN"
     if sshd -t 2>/dev/null; then
-      echo "ssh password logins will be turned off. These keys can still log in:"
-      while IFS= read -r f; do
-        echo "  $f"
-        ssh-keygen -lf "$f" 2>/dev/null | sed 's/^/    /' || true
-      done <<<"$ak_files"
+      echo "ssh password logins will be turned off. These keys (for $ssh_acct) can still log in:"
+      printf '  %s\n' "${usable_keys[@]}"
       echo "  (to keep password logins, re-run with --no-ssh-hardening)"
       reload_sshd || echo "WARNING: could not reload sshd; the change applies at its next start." >&2
       # Another file may win over ours (the first value found is used).
       eff=$(sshd -T 2>/dev/null || true)
-      if ! grep -qx 'passwordauthentication no' <<<"$eff" || ! grep -qx 'kbdinteractiveauthentication no' <<<"$eff"; then
-        echo "WARNING: password logins are still enabled by another sshd setting:" >&2
-        grep -lEi '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication)' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | grep -v "^$SSHD_DROPIN\$" | sed 's/^/WARNING:   /' >&2 || true
+      if ! grep -qx 'passwordauthentication no' <<<"$eff" || ! grep -qx 'kbdinteractiveauthentication no' <<<"$eff" \
+         || ! grep -Eqx 'permitrootlogin (prohibit-password|without-password)' <<<"$eff"; then
+        echo "WARNING: another sshd setting overrides the key-only drop-in (password login or root login):" >&2
+        grep -lEi '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin)' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | grep -v "^$SSHD_DROPIN\$" | sed 's/^/WARNING:   /' >&2 || true
       fi
     else
       echo "WARNING: sshd -t rejected the key-only drop-in; keeping the old ssh configuration." >&2
