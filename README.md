@@ -172,8 +172,11 @@ cd rustptt-server-<ver>-linux-x86_64        # 解開後含 rustptt-server 的資
 | `--data-disk ID_OR_DEV` | 定位歷史放另一顆硬碟（阿里雲磁碟 ID 或 `/dev` 路徑），掛在 `/var/lib/rustptt-locations` |
 | `--format-new-disk` | 允許格式化 `--data-disk`（只限完全空白的硬碟） |
 | `--ota-key FILE` | 建立 CI 推送 APK 用的受限 SSH 帳號（見〈更新 APK〉） |
+| `--rollback` | 退回上次升級前的版本（必須單獨使用，見下方） |
 
 再執行一次 `install.sh` 就是升級：執行檔與 unit 檔會更新並重新啟動，設定檔、狀態、硬碟與 OTA 設定都保留。
+新版執行檔與已安裝的不同時，舊的執行檔與 unit 檔會先留成 `.prev`；新版若 20 秒內沒有啟動並回應 UDP ping，`install.sh` 會自動換回舊版、重新啟動，並以結束碼 1 回報升級失敗。
+要手動退回上一版（例如用手機 ssh），在 VPS 上任一個 bundle 目錄執行 `./install.sh --rollback`：它只對調目前版本與 `.prev`，設定檔、防火牆與狀態都不動；再執行一次就換回來。
 
 VPS 請在阿里雲建立 ECS 時選擇「金鑰對」登入（ssh 密碼登入因此保持關閉）。`install.sh` 不會修改 sshd 設定，只在 `sshd -T` 顯示密碼登入開啟時印出 `WARNING`。
 

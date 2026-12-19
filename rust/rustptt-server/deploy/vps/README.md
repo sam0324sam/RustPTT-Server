@@ -61,7 +61,16 @@ install.sh refuses a bundle whose architecture does not match the machine.
 systemctl status rustptt-server
 journalctl -u rustptt-server -f                  # live log, including denoise stats
 nano /etc/rustptt-server/rustptt-server.env && systemctl restart rustptt-server
+/root/<bundle>/install.sh --rollback             # back to the version the last upgrade replaced
 ```
+
+### Rollback
+
+An upgrade whose binary differs from the installed one first keeps the installed binary and unit as `/usr/local/bin/rustptt-server.prev` and `/etc/rustptt-server/rustptt-server.service.prev`. Re-running the same bundle leaves them alone, so they always hold the real previous version. If the new version is not active and answering a UDP ping within 20 s, install.sh puts the previous binary and unit back, restarts, prints the log tail and `error: upgrade failed; rolled back to the previous version`, and exits 1.
+
+To roll back by hand (for example from a phone ssh app), run `install.sh --rollback` from any bundle directory on the VPS; the script only swaps files, so the bundle's own binary is not used. It swaps the installed and `.prev` binary and unit, restarts and waits up to 20 s (exit 0 when ready, 1 when not). Running it again swaps back. It touches nothing else: the env file, firewall, state, data disk and OTA setup stay as they are.
+
+An older binary can read state written by a newer one, because `State` does not use `deny_unknown_fields`: fields it does not know are ignored (and dropped the next time it saves the state).
 
 ### State backups
 
@@ -252,4 +261,6 @@ device: format once, never format again, voice without the disk, takeover when i
 again. The first install uses `--ota-key`, and the OTA part pushes an APK over ssh as CI does,
 checks that the server offers it (also when the new APK has the same length), and that the account
 can run nothing else. The watchdog part leaves the server idle for 40 s (it must not be
-restarted), then freezes it with SIGSTOP (systemd must restart it within 60 s). With `--keep` the container stays up, and clients can connect to this PC on port 64748.
+restarted), then freezes it with SIGSTOP (systemd must restart it within 60 s). The rollback
+part upgrades to a changed copy of the bundle, rolls back with `--rollback`, then installs a copy
+whose binary never starts and checks that install.sh rolls it back by itself. With `--keep` the container stays up, and clients can connect to this PC on port 64748.

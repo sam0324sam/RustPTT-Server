@@ -22,9 +22,16 @@
 #                           /var/lib/rustptt-ota, which the server offers to the radios. FILE
 #                           holds the CI public key(s), one per line; keys are added, never
 #                           duplicated. Needs jq (installed if missing).
+#   --rollback              go back to the version the last upgrade replaced: swap the installed
+#                           binary and unit with the kept .prev copies, restart and wait up to
+#                           20 s for it (exit 1 if not ready). Must be the only option; nothing
+#                           else (env file, firewall, state) is touched. Any bundle directory works.
 #
 # Re-running is an upgrade: the binary and unit files are replaced and the service restarted.
 # The env file, state, swap, data disk and OTA setup are kept unless an option above changes them.
+# When the new binary differs from the installed one, the installed binary and unit are kept as
+# /usr/local/bin/rustptt-server.prev and /etc/rustptt-server/rustptt-server.service.prev; if the
+# new version is not ready within 20 s, they are put back automatically and the run exits 1.
 set -euo pipefail
 
 BIN_DST=/usr/local/bin/rustptt-server
@@ -41,6 +48,12 @@ LOC_DROPIN=$UNIT_DIR/rustptt-server.service.d/datadisk.conf
 OTA_USER=rustptt-ota
 OTA_DIR=/var/lib/rustptt-ota
 OTA_BIN=/usr/local/bin/rustptt-ota-receive
+UNIT_FILE=$UNIT_DIR/rustptt-server.service
+# The version an upgrade replaced. The unit goes with the binary: an older binary may not speak
+# the newer unit's readiness protocol (Type=notify waits for READY=1).
+BIN_PREV=$BIN_DST.prev
+UNIT_PREV=$ETC/rustptt-server.service.prev
+READY_WAIT=20
 
 here=$(cd "$(dirname "$0")" && pwd)
 state_src=""
@@ -55,6 +68,12 @@ ota_key=""
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
 
+# --rollback is handled on its own, before anything else.
+rollback=0
+for arg in "$@"; do [ "$arg" != --rollback ] || rollback=1; done
+[ "$rollback" -eq 0 ] || [ $# -eq 1 ] || die "--rollback must be the only option (usage: install.sh --rollback)"
+[ "$rollback" -eq 0 ] || shift
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --state) state_src=${2:?}; shift 2 ;;
@@ -65,7 +84,7 @@ while [ $# -gt 0 ]; do
     --data-disk) data_disk=${2:?}; shift 2 ;;
     --format-new-disk) format_new_disk=1; shift ;;
     --ota-key) ota_key=${2:?}; shift 2 ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
@@ -93,6 +112,51 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+
+# The port in the env file (64738 if there is none yet).
+env_port() {
+  local p=""
+  [ ! -f "$ENV_FILE" ] || p=$(sed -n 's/^MUMBLE_CONFIG_PORT=//p' "$ENV_FILE" | tail -n1)
+  echo "${p:-64738}"
+}
+
+# put_file MODE SRC DST: replaces DST through a temporary file next to it, so DST is never
+# half written.
+put_file() {
+  install -m "$1" "$2" "$3.new"
+  mv -f "$3.new" "$3"
+}
+
+# wait_ready SECONDS: succeeds once, within SECONDS, the service is active (Type=notify: after
+# READY=1) with no start job still pending (so the answer comes from the new process) and
+# answers a UDP ping on $port.
+wait_ready() {
+  local end=$((SECONDS + $1)) ok
+  while [ "$SECONDS" -lt "$end" ]; do
+    # The braces keep 2>/dev/null to the open: on a bare exec it would silence stderr for good.
+    if systemctl is-active --quiet rustptt-server.service \
+      && ! systemctl list-jobs --no-legend rustptt-server.service 2>/dev/null | grep -q rustptt-server \
+      && { exec 3<>"/dev/udp/127.0.0.1/$port"; } 2>/dev/null; then
+      ok=0
+      printf '\0\0\0\0\0\0\0\0\0\0\0\1' >&3
+      if [ "$(timeout 1 head -c 24 <&3 | wc -c)" -eq 24 ]; then ok=1; fi
+      exec 3>&- 3<&-
+      [ "$ok" -eq 0 ] || return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Restarts the server without waiting for READY=1 (TimeoutStartSec=30 would block longer than
+# the readiness wait); wait_ready follows.
+restart_server() {
+  systemctl restart --no-block rustptt-server.service || true
+}
+
+journal_tail() {
+  journalctl -u rustptt-server -n "${1:-10}" --no-pager -o cat || true
+}
 
 # Prints the block device for an Alibaba Cloud disk ID (d-...) or a /dev path.
 resolve_disk() {
@@ -178,6 +242,43 @@ check_disk_has_marker() {
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 command -v systemctl >/dev/null || die "systemd is required"
+
+# --- Manual rollback: swap the installed and the .prev binary and unit, restart, wait. Nothing
+# else is touched (env file, firewall, state, data disk, OTA).
+if [ "$rollback" -eq 1 ]; then
+  [ -f "$BIN_PREV" ] || die "no previous version to roll back to"
+  [ -f "$BIN_DST" ] || die "$BIN_DST is missing; reinstall from a bundle instead"
+  [ ! -f "$UNIT_PREV" ] || [ -f "$UNIT_FILE" ] || die "$UNIT_FILE is missing; reinstall from a bundle instead"
+  port=$(env_port)
+  step "rolling back to the previous version"
+  # Stage all four copies next to their targets first, then move them into place.
+  install -m 0755 "$BIN_PREV" "$BIN_DST.new"
+  install -m 0755 "$BIN_DST" "$BIN_PREV.new"
+  swap_unit=0
+  if [ -f "$UNIT_PREV" ]; then
+    install -m 0644 "$UNIT_PREV" "$UNIT_FILE.new"
+    install -m 0644 "$UNIT_FILE" "$UNIT_PREV.new"
+    swap_unit=1
+  fi
+  mv -f "$BIN_DST.new" "$BIN_DST"
+  mv -f "$BIN_PREV.new" "$BIN_PREV"
+  if [ "$swap_unit" -eq 1 ]; then
+    mv -f "$UNIT_FILE.new" "$UNIT_FILE"
+    mv -f "$UNIT_PREV.new" "$UNIT_PREV"
+  fi
+  systemctl daemon-reload
+  restart_server
+  step "waiting up to $READY_WAIT s for the server to be ready on udp/$port"
+  if wait_ready "$READY_WAIT"; then
+    journal_tail 3
+    echo
+    echo "Rolled back. The replaced version is now $BIN_PREV; run --rollback again to return to it."
+    exit 0
+  fi
+  journal_tail
+  die "the rolled-back version is not ready after $READY_WAIT s; see: journalctl -u rustptt-server"
+fi
+
 [ -x "$here/rustptt-server" ] || die "rustptt-server binary not found next to install.sh"
 # The bundle's architecture is the binary's ELF e_machine (bytes 18-19, little endian).
 case "$(od -An -tx1 -j18 -N2 "$here/rustptt-server" | tr -d ' \n')" in
@@ -271,8 +372,7 @@ if [ -n "$server_password" ]; then
   chmod 0600 "$tmp"
   mv "$tmp" "$ENV_FILE"
 fi
-port=$(sed -n 's/^MUMBLE_CONFIG_PORT=//p' "$ENV_FILE" | tail -n1)
-port=${port:-64738}
+port=$(env_port)
 
 # --- OTA push account. Set up with --ota-key; a later run without it keeps what is there
 # (and refreshes the receiver script).
@@ -506,36 +606,52 @@ if [ -n "$state_src" ]; then
 fi
 
 step "installing $BIN_DST"
-install -m 0755 "$here/rustptt-server" "$BIN_DST.new"
-mv -f "$BIN_DST.new" "$BIN_DST"
-install -m 0644 "$here/rustptt-server.service" "$UNIT_DIR/rustptt-server.service"
+# Keep the installed version for a rollback, but only when this bundle brings a different binary:
+# re-running the same bundle must not overwrite the real previous version.
+replaced=0
+if [ -f "$BIN_DST" ] && ! cmp -s "$here/rustptt-server" "$BIN_DST"; then
+  step "keeping the installed version as $BIN_PREV"
+  put_file 0755 "$BIN_DST" "$BIN_PREV"
+  if [ -f "$UNIT_FILE" ]; then
+    put_file 0644 "$UNIT_FILE" "$UNIT_PREV"
+  else
+    rm -f "$UNIT_PREV"
+  fi
+  replaced=1
+fi
+put_file 0755 "$here/rustptt-server" "$BIN_DST"
+put_file 0644 "$here/rustptt-server.service" "$UNIT_FILE"
 install -m 0755 "$here/rustptt-state-backup" /usr/local/bin/rustptt-state-backup
 install -m 0644 "$here/rustptt-state-backup.service" "$here/rustptt-state-backup.timer" "$UNIT_DIR/"
 
 systemctl daemon-reload
-systemctl enable -q --now rustptt-state-backup.timer
+# A backup timer that cannot start must not keep the server from being restarted.
+systemctl enable -q --now rustptt-state-backup.timer \
+  || echo "warning: could not enable rustptt-state-backup.timer; state backups are off" >&2
 if [ "$firewall" -eq 1 ]; then
   systemctl enable -q rustptt-firewall.service
   systemctl restart rustptt-firewall.service
 fi
 systemctl enable -q rustptt-server.service
-# Type=notify: this waits for READY=1 and fails when the server cannot start; the ping wait
-# below then reports it together with the journal.
-systemctl restart rustptt-server.service || true
+restart_server
 
-step "waiting for the server to answer pings on udp/$port"
-ok=0
-for _ in $(seq 1 30); do
-  if exec 3<>"/dev/udp/127.0.0.1/$port" 2>/dev/null; then
-    printf '\0\0\0\0\0\0\0\0\0\0\0\1' >&3
-    if [ "$(timeout 1 head -c 24 <&3 | wc -c)" -eq 24 ]; then ok=1; fi
-    exec 3>&- 3<&-
+step "waiting up to $READY_WAIT s for the server to be ready on udp/$port"
+if ! wait_ready "$READY_WAIT"; then
+  journal_tail
+  [ "$replaced" -eq 1 ] || die "server did not answer; see: journalctl -u rustptt-server"
+  echo "the new version is not ready; rolling back to the previous version" >&2
+  put_file 0755 "$BIN_PREV" "$BIN_DST"
+  [ ! -f "$UNIT_PREV" ] || put_file 0644 "$UNIT_PREV" "$UNIT_FILE"
+  systemctl daemon-reload
+  restart_server
+  if wait_ready "$READY_WAIT"; then
+    journal_tail
+    die "upgrade failed; rolled back to the previous version"
   fi
-  [ "$ok" -eq 1 ] && break
-  sleep 1
-done
-journalctl -u rustptt-server -n 3 --no-pager -o cat || true
-[ "$ok" -eq 1 ] || die "server did not answer; see: journalctl -u rustptt-server"
+  journal_tail
+  die "upgrade failed, and the rolled-back previous version is not ready after $READY_WAIT s either; see: journalctl -u rustptt-server"
+fi
+journal_tail 3
 
 echo
 echo "RustPTT-Server is running on port $port (tcp+udp)."

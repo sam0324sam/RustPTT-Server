@@ -6,7 +6,9 @@
 # again; voice keeps working without it; the server takes it over once it is mounted again).
 # The first install also sets up the OTA push account (--ota-key): the scenario pushes an APK
 # over ssh the way CI does and checks the server offers it. The watchdog scenario leaves the
-# server idle past WatchdogSec (no restart), then freezes it with SIGSTOP (restarted).
+# server idle past WatchdogSec (no restart), then freezes it with SIGSTOP (restarted). The
+# rollback scenario upgrades to a changed copy of the bundle and rolls it back by hand, then
+# installs a copy that never becomes ready and checks install.sh rolls it back by itself.
 #
 #   run-vps-sim.sh [--keep] [deploy.sh options...]
 #     --keep  leave the container running afterwards (RustPTT on this PC's port 64748)
@@ -255,6 +257,44 @@ check "disk taken over within 35 s" "log_since \"\$c\" \"locations: disk mode.*\
 check "sentinel survived"           "[ -f \$mnt/sentinel ]"
 check "ota setup kept without --ota-key" "[ \$(grep -c '^restrict,command=' /home/rustptt-ota/.ssh/authorized_keys) -eq 1 ] && grep -q '^RUSTPTT_OTA_DIR=' /etc/rustptt-server/rustptt-server.env"
 EOF
+
+echo "### rollback"
+# B is the bundle installed above. B2 is B with one byte more in the binary (still runnable) and
+# a marked unit, so it counts as another version. Bbad's "binary" is /bin/false: it never
+# becomes ready, so its install must roll back to B by itself.
+B=$(remote 'set -e; b=$(ls -td /root/rustptt-server-vps-*/ | head -n1); b=${b%/}
+  rm -rf /root/rb-b2 /root/rb-bad
+  cp -a "$b" /root/rb-b2; cp -a "$b" /root/rb-bad
+  printf x >>/root/rb-b2/rustptt-server
+  echo "# b2" >>/root/rb-b2/rustptt-server.service
+  cp /bin/false /root/rb-bad/rustptt-server
+  for d in /root/rb-b2 /root/rb-bad; do (cd "$d" && sha256sum rustptt-server rustptt-ota-receive >SHA256SUMS); done
+  echo "$b"') || B=/nonexistent
+echo "info rollback base bundle: $B"
+remote "/root/rb-b2/install.sh --server-password ci-test </dev/null" || echo "info B2 install failed"
+run_checks B="$B" <<'EOF'
+check "prev kept on upgrade"        "cmp /usr/local/bin/rustptt-server.prev \$B/rustptt-server && cmp /etc/rustptt-server/rustptt-server.service.prev \$B/rustptt-server.service"
+EOF
+remote "/root/rb-b2/install.sh --rollback </dev/null" || echo "info manual rollback failed"
+run_checks B="$B" <<'EOF'
+check "manual rollback restores previous" "cmp /usr/local/bin/rustptt-server \$B/rustptt-server && cmp /usr/local/bin/rustptt-server.prev /root/rb-b2/rustptt-server && systemctl is-active --quiet rustptt-server && udp_ping"
+check "rollback restores the previous unit file" "cmp /etc/systemd/system/rustptt-server.service \$B/rustptt-server.service && grep -q '# b2' /etc/rustptt-server/rustptt-server.service.prev"
+EOF
+rc=0
+remote "/root/rb-bad/install.sh --server-password ci-test </dev/null" || rc=$?
+run_checks B="$B" rc="$rc" <<'EOF'
+check "failed upgrade exits non-zero and rolls back" "[ \$rc -ne 0 ] && cmp /usr/local/bin/rustptt-server \$B/rustptt-server && systemctl is-active --quiet rustptt-server && udp_ping"
+EOF
+# The same bundle twice: nothing differs, so .prev (file identity and content) stays as it is.
+prev_id='stat -c %i:%Y /usr/local/bin/rustptt-server.prev && sha256sum </usr/local/bin/rustptt-server.prev'
+p1=$(remote "$prev_id") || p1=missing-before
+remote "$B/install.sh --server-password ci-test </dev/null && $B/install.sh --server-password ci-test </dev/null" \
+  || echo "info same-bundle install failed"
+p2=$(remote "$prev_id") || p2=missing-after
+run_checks p1="$p1" p2="$p2" <<'EOF'
+check "same bundle does not overwrite .prev" "[ \"\$p1\" = \"\$p2\" ] && systemctl is-active --quiet rustptt-server"
+EOF
+remote "rm -rf /root/rb-b2 /root/rb-bad" || true
 
 echo "### firewall: ssh flood"
 # An ssh session opened before the flood must survive it; voice must not notice. Everything
