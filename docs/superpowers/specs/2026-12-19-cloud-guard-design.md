@@ -9,12 +9,11 @@
 
 ## 使用者的決定
 - Docker 容器跑在 NAS（`/vol2/1000/docker/rustptt-guard`）；映像由 GitHub CI 推到 GHCR，**NAS 不 build**。
-- 先建 20 GB 資料碟（不隨實例釋放）→ EIP 固定 IP → 開實例；實例用金鑰對登入。
+- **沒有資料碟**（2026-12-19 使用者決定，省錢）：只用最小的系統碟；重建時資料不見就不見。EIP 固定 IP；實例用金鑰對登入。
 - 規格 1C/0.5G 搶佔式（`ecs.t5-lc2m1.nano`），Debian 13。
 - 搶佔式沒庫存（A）：先試其他小規格搶佔式，都沒有就開按量付費；之後由使用者手動換回。
 - 用**主帳號 AccessKey**（不開 RAM 子帳號），由使用者自己填進 NAS `.env`。
 - **一切從簡**（2026-12-19）。真正必要的身分只有 4 樣：伺服器密碼、SuperUser 密碼、伺服器憑證、SSH 主機金鑰。頻道、帳號、定位、日誌、OTA 檔都是小事，重建後遺失可接受。
-- 資料碟留著，只放定位紀錄（沿用現有 `install.sh --data-disk`，不改）。
 - VPS 上的資料不傳回 NAS。
 - Telegram 通知：偵測到不見、重建成功或失敗、改開按量付費、API 認證失敗。
 
@@ -31,8 +30,8 @@
 - `paused` → 跳過。
 - 查帶標籤 `rustptt-site=<site>` 的實例。API 出錯 → 這輪不動作（認證錯誤發 Telegram，30 分鐘去重）。
 - 0 台且連續 2 次 → 建新實例（含規格備援）。
-- 實例 `Stopped` → 確認資料碟、EIP 已掛 → 開機。
-- 實例 `Running` 但還沒部署過（`deployed_instance_id` 不同）→ 部署（新實例匯入身分種子，帶資料碟但不格式化）→ UDP ping 確認 → Telegram「重建成功」。
+- 實例 `Stopped` → 確認 EIP 已綁 → 開機。
+- 實例 `Running` 但還沒部署過（`deployed_instance_id` 不同）→ 部署（新實例匯入身分種子）→ UDP ping 確認 → Telegram「重建成功」。
 - 重建失敗 → Telegram（同一 site 每 30 分鐘最多一則），下一輪再試。
 - 過渡狀態（Pending/Starting/Stopping）→ 等。
 
@@ -40,7 +39,7 @@
 `up SITE`（建資源＋第一次部署）、`watch`（常駐）、`status`、`pause SITE`、`resume SITE`、`redeploy SITE`。
 
 ## 非目標 / 反目標
-- 非目標：VPS 資料備份回 NAS；跨可用區重建（資料碟綁可用區）；自動拆除資源；網頁介面；e2e 模擬環境（直接用日本實機驗收）。
+- 非目標：VPS 資料備份回 NAS；資料碟；自動拆除資源；網頁介面；e2e 模擬環境（直接用日本實機驗收）。
 - 反目標：API 抖動時誤判不見而重複建機；使用者想刪機時又被建回來（所以要 `pause`）；秘密出現在日誌、通知、映像或 Git。
 
 ## 測試

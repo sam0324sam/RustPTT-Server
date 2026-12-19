@@ -17,7 +17,7 @@
 - **秘密只來自環境變數**：`ALIBABA_CLOUD_ACCESS_KEY_ID`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET`、`RUSTPTT_SERVER_PASSWORD`、`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`。它們與 `data/` 裡的私鑰、`state-seed.json` 內容，不得出現在日誌、例外訊息、Telegram 訊息、映像或 Git；`repr()` 遮蔽。
 - **標籤**：守護程式建立的每個資源帶 `rustptt-site=<site>`；找資源一律依標籤。
 - **搶佔式**：`SpotStrategy=SpotAsPriceGo`、`SpotInterruptionBehavior=Terminate`；依 `spot_types` 順序，全無庫存再依 `payg_types` 開 `SpotStrategy=NoSpot`。
-- **資料碟**：20 GB，CreateDisk 獨立建立，掛上後 `DeleteWithInstance=false`。只有 `up` 在本次新建的碟上傳 `--format-new-disk`。
+- **沒有資料碟**（使用者決定）：只用系統碟（`system_disk_gb` 預設 20）；不傳 `--data-disk`。
 - **監控**：每 60 秒；API 錯誤不動作；0 台連續 2 次才建；Pending/Starting/Stopping 等待；Stopped → 開機；Running 且 `instance_id != deployed_instance_id` → 部署；paused → 跳過。
 - **Telegram**：不見、重建成功（IP、規格、spot/payg、耗時）、重建失敗、改開按量付費、認證錯誤；同一 key 30 分鐘去重；發送失敗只寫日誌。
 - **安全組**：RustPTT 埠（預設 64738）TCP+UDP、22/TCP，來源 `0.0.0.0/0`。
@@ -30,7 +30,7 @@
 
 1. **API 抖動**：DescribeInstances 逾時、限流、認證失敗時絕不建新機。→ Task 3 `test_api_errors_never_create`
 2. **守護程式中途重啟**：實例已建但未掛碟／未綁 EIP／未部署時重啟，下一輪接著做完，不多建一台。→ Task 3 `test_resume_after_restart`
-3. **舊實例還佔著資料碟或 EIP**：先解綁再綁到新實例。→ Task 2 `test_stale_bindings_released`
+3. **舊實例還佔著 EIP**：先解綁再綁到新實例。→ Task 2 `test_stale_bindings_released`
 4. **pause 時正在建**：每個步驟之間檢查 paused，停在步驟邊界。→ Task 3 `test_pause_between_steps`
 5. **秘密外洩**：AccessKey、密碼、私鑰、種子不出現在任何輸出。→ Task 1 `test_call_never_leaks_key`、Task 2 `test_password_not_logged`
 
