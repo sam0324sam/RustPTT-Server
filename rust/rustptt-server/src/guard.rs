@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Max IP keys tracked by the failed-auth throttle; the oldest is evicted beyond this.
@@ -100,7 +100,8 @@ impl AuthThrottle {
     }
 }
 
-/// Limits concurrent connections per IP key that are not yet authenticated.
+/// Limits concurrent connections per IP key that are not yet authenticated. Its lock ignores
+/// poison: a guard may be dropped while `world` is held, and must never poison it.
 pub struct PreAuthLimiter {
     per_ip: usize,
     counts: Mutex<HashMap<IpAddr, usize>>,
@@ -112,7 +113,7 @@ impl PreAuthLimiter {
     }
 
     pub fn try_acquire(self: &Arc<Self>, key: IpAddr) -> Option<PreAuthGuard> {
-        let mut m = self.counts.lock().unwrap();
+        let mut m = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         let cur = m.get(&key).copied().unwrap_or(0);
         if cur >= self.per_ip {
             return None;
@@ -122,7 +123,7 @@ impl PreAuthLimiter {
     }
 
     pub fn count(&self, key: IpAddr) -> usize {
-        self.counts.lock().unwrap().get(&key).copied().unwrap_or(0)
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied().unwrap_or(0)
     }
 }
 
@@ -133,7 +134,7 @@ pub struct PreAuthGuard {
 
 impl Drop for PreAuthGuard {
     fn drop(&mut self) {
-        let mut m = self.limiter.counts.lock().unwrap();
+        let mut m = self.limiter.counts.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(c) = m.get_mut(&self.key) {
             *c = c.saturating_sub(1);
             if *c == 0 {

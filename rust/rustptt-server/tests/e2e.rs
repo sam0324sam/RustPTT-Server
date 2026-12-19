@@ -380,8 +380,6 @@ async fn crypt_resync_request_and_client_nonce() {
     srv.shutdown.cancel();
 }
 
-const BANNED_REASON: &str = "登入失敗次數過多，請 10 分鐘後再試";
-
 fn password_config(dir: &std::path::Path) -> rustptt_server::Config {
     let mut cfg = test_config(dir);
     cfg.server_password = Some("pw".into());
@@ -400,9 +398,9 @@ async fn fail_logins(addr: std::net::SocketAddr, name: &str, n: usize, expect: m
     }
 }
 
-fn assert_banned(rej: mp::Reject) {
+fn assert_banned(rej: mp::Reject, ban: Duration) {
     assert_eq!(rej.r#type, Some(mp::reject::RejectType::None as i32));
-    assert_eq!(rej.reason.as_deref(), Some(BANNED_REASON));
+    assert_eq!(rej.reason, Some(rustptt_server::server::banned_reason(ban)));
 }
 
 #[tokio::test]
@@ -410,7 +408,10 @@ async fn ten_wrong_passwords_ban_the_ip_even_for_the_right_one() {
     let dir = tempfile::tempdir().unwrap();
     let srv = start(password_config(dir.path())).await;
     fail_logins(srv.addr, "Alice", 10, mp::reject::RejectType::WrongServerPw).await;
-    assert_banned(try_login(srv.addr, "Alice", "pw").await.err().expect("banned"));
+    let rej = try_login(srv.addr, "Alice", "pw").await.err().expect("banned");
+    // The default 300 s ban must tell the user five minutes.
+    assert!(rej.reason.as_deref().is_some_and(|r| r.contains("請 5 分鐘後再試")), "{:?}", rej.reason);
+    assert_banned(rej, rustptt_server::Config::default().auth_ban);
     srv.shutdown.cancel();
 }
 
@@ -419,7 +420,7 @@ async fn wrong_superuser_passwords_count_toward_the_ban() {
     let dir = tempfile::tempdir().unwrap();
     let srv = start(test_config(dir.path())).await;
     fail_logins(srv.addr, "SuperUser", 10, mp::reject::RejectType::WrongUserPw).await;
-    assert_banned(try_login(srv.addr, "SuperUser", SU_PASSWORD).await.err().expect("banned"));
+    assert_banned(try_login(srv.addr, "SuperUser", SU_PASSWORD).await.err().expect("banned"), rustptt_server::Config::default().auth_ban);
     srv.shutdown.cancel();
 }
 

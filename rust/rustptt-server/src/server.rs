@@ -29,8 +29,12 @@ const MAX_TEXT_LEN: usize = 5000;
 const MAX_NAME_LEN: usize = 100;
 /// Sent to a session replaced by a newer login with the same name (shown on the kicked device).
 const REPLACED_REASON: &str = "此名稱已在其他裝置登入";
-/// Sent (as `RejectType::None`) to logins from an address banned for failed logins.
-const BANNED_REASON: &str = "登入失敗次數過多，請 10 分鐘後再試";
+/// Reject text (sent as `RejectType::None`) for logins from an address banned for failed
+/// logins. The wait is the ban length rounded up to whole minutes, so the two never disagree.
+pub fn banned_reason(ban: Duration) -> String {
+    let minutes = ban.as_millis().div_ceil(60_000).max(1);
+    format!("登入失敗次數過多，請 {minutes} 分鐘後再試")
+}
 /// Concurrent SuperUser password checks (PBKDF2 on the blocking pool).
 pub(crate) const SU_VERIFY_PERMITS: usize = 1;
 /// Rate-limited warnings log at most one line per this interval, with a suppressed count.
@@ -597,7 +601,7 @@ impl Server {
         let key = ip_key(client.peer.ip());
         if self.auth_throttle().is_banned(key, Instant::now()) {
             debug!(peer = %client.peer, "auth refused: address banned after failed logins");
-            client.send(reject(RejectType::None, BANNED_REASON));
+            client.send(reject(RejectType::None, &banned_reason(self.cfg.auth_ban)));
             return Flow::Close("auth throttled");
         }
         let is_su = name.eq_ignore_ascii_case(SUPERUSER_NAME);
@@ -1476,6 +1480,15 @@ mod tests {
 
     fn fix(seq: u64, t: i64) -> mp::RustpttFix {
         mp::RustpttFix { seq: Some(seq), time_ms: Some(t), ..Default::default() }
+    }
+
+    #[test]
+    fn banned_reason_rounds_the_ban_up_to_whole_minutes() {
+        let mins = |secs| banned_reason(Duration::from_secs(secs));
+        assert_eq!(mins(300), "登入失敗次數過多，請 5 分鐘後再試");
+        assert!(mins(301).contains("請 6 分鐘"));
+        assert!(mins(1).contains("請 1 分鐘"));
+        assert!(banned_reason(Duration::ZERO).contains("請 1 分鐘"));
     }
 
     #[test]
