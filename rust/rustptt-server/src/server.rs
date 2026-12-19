@@ -503,7 +503,11 @@ pub struct Server {
     pub cfg: Config,
     pub epoch: Instant,
     pub world: Arc<Mutex<World>>,
-    store: Store,
+    store: Arc<Store>,
+    /// Generation of the last state snapshot taken (bumped under `world`, so it follows the order of changes).
+    state_gen: AtomicU64,
+    /// State writes queued or running on the blocking pool (waited on at shutdown).
+    state_writes: Arc<AtomicUsize>,
     pub udp: Arc<UdpSocket>,
     udp_map: Mutex<HashMap<SocketAddr, Arc<Client>>>,
     /// Everyone's latest location and today's track. Lock order: world -> locations; never
@@ -561,7 +565,9 @@ impl Server {
             cfg,
             epoch: Instant::now(),
             world: Arc::new(Mutex::new(World { channels, conns: HashMap::new(), next_session: 1, state })),
-            store,
+            store: Arc::new(store),
+            state_gen: AtomicU64::new(0),
+            state_writes: Arc::new(AtomicUsize::new(0)),
             udp,
             udp_map: Mutex::new(HashMap::new()),
             locations,
@@ -604,15 +610,37 @@ impl Server {
         }
     }
 
+    /// Snapshots the channel list into the state while `world` is held (cheap, no I/O), then
+    /// writes and fsyncs it on the blocking pool. Writers are ordered by generation, so an older
+    /// snapshot never lands after a newer one. Failure is logged, not reported to the caller.
     fn persist(&self, w: &mut World) {
         w.state.channels = w
             .channels
             .iter()
             .map(|(id, c)| ChannelRecord { id: *id, parent: c.parent, name: c.name.clone(), position: c.position })
             .collect();
-        if let Err(e) = self.store.save(&w.state) {
-            warn!("saving state failed: {e:#}");
+        let snapshot = w.state.clone();
+        let generation = self.state_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let store = self.store.clone();
+        let writes = self.state_writes.clone();
+        writes.fetch_add(1, Ordering::AcqRel);
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = store.save_generation(generation, &snapshot) {
+                warn!("saving state failed: {e:#}");
+            }
+            writes.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
+
+    /// Waits (up to 5 s) for queued state writes to finish; called at shutdown.
+    pub async fn flush_state(&self) {
+        for _ in 0..1000 {
+            if self.state_writes.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        warn!("state write still pending at shutdown");
     }
 
     /// Registers a new TLS connection; returns its client handle. `preauth` is the connection's

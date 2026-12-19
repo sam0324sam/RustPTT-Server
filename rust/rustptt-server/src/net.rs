@@ -128,6 +128,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
             if !matches!(flushed, Ok(true)) && server.loc_writer.is_disk_mode() {
                 warn!("locations: latest.json not written at shutdown");
             }
+            server.flush_state().await;
         }
     });
     Ok(RunningServer { addr, server, shutdown, join })

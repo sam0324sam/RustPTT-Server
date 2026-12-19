@@ -83,11 +83,13 @@ impl State {
 /// Owns the on-disk location of the state file.
 pub struct Store {
     path: PathBuf,
+    /// Newest generation written by `save_generation`; also serializes those writes.
+    written: std::sync::Mutex<u64>,
 }
 
 impl Store {
     pub fn new(data_dir: &Path) -> Self {
-        Self { path: data_dir.join(STATE_FILE) }
+        Self { path: data_dir.join(STATE_FILE), written: std::sync::Mutex::new(0) }
     }
 
     pub fn path(&self) -> &Path {
@@ -116,22 +118,45 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-            let mut f = o.open(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(state)?)?;
-            f.sync_all()?;
+        // A stale temp file would keep its old mode; start from a fresh 0600 one.
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = self.write_and_swap(&tmp, state) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &self.path)?;
+        // From here the new state is in place; a directory-sync failure is reported but not undone.
         #[cfg(unix)]
         if let Some(dir) = self.path.parent() {
             std::fs::File::open(dir)?.sync_all()?;
         }
         Ok(())
+    }
+
+    fn write_and_swap(&self, tmp: &Path, state: &State) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(state)?)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(tmp, &self.path)?;
+        Ok(())
+    }
+
+    /// Saves `state` unless a newer generation was already written, so an older snapshot can
+    /// never land after a newer one. Returns whether this call wrote. Blocking (fsync): call off
+    /// the async workers.
+    pub fn save_generation(&self, generation: u64, state: &State) -> anyhow::Result<bool> {
+        let mut last = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        if generation <= *last {
+            return Ok(false);
+        }
+        self.save(state)?;
+        *last = generation;
+        Ok(true)
     }
 }
 
@@ -190,6 +215,36 @@ mod tests {
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert!(names.iter().all(|n| !n.to_string_lossy().ends_with(".json.tmp")), "{names:?}");
         assert_eq!(store.load_or_create().unwrap().channels.len(), 2);
+    }
+
+    #[test]
+    fn older_generation_never_overwrites_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut s = store.load_or_create().unwrap();
+        let old = s.clone();
+        s.channels.push(ChannelRecord { id: 1, parent: Some(0), name: "x".into(), position: 0 });
+        assert!(store.save_generation(2, &s).unwrap());
+        assert!(!store.save_generation(1, &old).unwrap());
+        assert!(!store.save_generation(2, &old).unwrap());
+        assert_eq!(store.load_or_create().unwrap().channels.len(), 2);
+        assert!(store.save_generation(3, &old).unwrap());
+        assert_eq!(store.load_or_create().unwrap().channels.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_is_0600_even_over_a_stale_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let tmp = store.path().with_extension("json.tmp");
+        std::fs::write(&tmp, b"stale").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        store.load_or_create().unwrap();
+        let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!tmp.exists());
     }
 
     #[test]
