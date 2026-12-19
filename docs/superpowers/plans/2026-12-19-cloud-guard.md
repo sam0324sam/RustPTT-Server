@@ -236,7 +236,7 @@
   - 映像 `ghcr.io/sam0324sam/rustptt-guard:latest` 與 `:<git sha 前 7 碼>`：`debian:trixie-slim` + `python3` + `openssh-client` + `ca-certificates` + 固定版本的 `aliyun` CLI（下載後以寫死在 Dockerfile 的 sha256 驗證）；非 root 使用者執行；`ENTRYPOINT ["rustptt-guard"]`、預設 `CMD ["watch"]`；`HEALTHCHECK` 檢查 `data/heartbeat` 在 3 分鐘內更新過（`watch` 每輪寫入）。
   - `compose.yml.example`：服務 `rustptt-guard`，`env_file: .env`，掛載 `./sites:/config/sites:ro`、`./data:/data`，`restart: unless-stopped`，日誌輪替（json-file，`max-size: 10m`、`max-file: 3`）。
   - `ram-policy.json`：只含實際呼叫到的 ECS、VPC（含 EIP）動作，資源範圍限本帳號。
-  - guard README（中文）：NAS 上的目錄與 `.env` 欄位、建立 RAM 子帳號並套用 `ram-policy.json`、Telegram（含用 `tg-test` 驗證）、各指令、旅程結束前先 `pause` 再到主控台釋放資源、搶佔式改按量付費後如何手動換回。
+  - guard README（中文）：NAS 上的目錄與 `.env` 欄位、AccessKey（使用者決定用主帳號 AccessKey；`ram-policy.json` 留作日後改用子帳號時的選項）、Telegram（含用 `tg-test` 驗證）、各指令、旅程結束前先 `pause` 再到主控台釋放資源、搶佔式改按量付費後如何手動換回。
   - `guard.yml`：PR 與 push 時（路徑 `rust/rustptt-server/deploy/guard/**`、`rust/rustptt-server/deploy/vps/rustptt-bootcmd.sh`）跑單元測試；master push 才建置並推 GHCR。所有 action 以 commit SHA 釘選。
 
 - [ ] **Step 1：加入 CI 的單元測試 job，先確認在本機以 `act` 以外的方式（`docker run debian:trixie-slim` + 掛載原始碼跑 unittest）能通過。**
@@ -273,7 +273,7 @@
 
 ### Task 8（控制者執行，需要使用者）：日本實機驗收
 
-不派實作代理。前置：本計畫已合併、映像已推上 GHCR、使用者已建立 RAM 子帳號（套用 `ram-policy.json`）並把 key 填入 NAS `.env`、伺服器已打 release tag（guard 需要 release bundle）。
+不派實作代理。前置：本計畫已合併、映像已推上 GHCR、使用者已把 AccessKey 填入 NAS `.env`、伺服器已打 release tag（guard 需要 release bundle）。
 
 - [ ] NAS 建立 `/vol2/1000/docker/rustptt-guard/{compose.yml,sites/japan.conf,data/}`（`region=ap-northeast-1`），`docker compose pull`。
 - [ ] `docker compose run --rm rustptt-guard up japan` → 服務可用，Telegram 收到建置完成。
