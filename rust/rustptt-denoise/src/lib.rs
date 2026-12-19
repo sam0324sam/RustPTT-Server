@@ -54,7 +54,10 @@ struct OpusEncoderRaw {
     _private: [u8; 0],
 }
 
-#[link(name = "opus")]
+// Windows (MSVC) links a static opus.lib (vcpkg x64-windows-static): the default dylib kind
+// would reference __imp_opus_* import thunks, which a static library does not provide.
+#[cfg_attr(windows, link(name = "opus", kind = "static"))]
+#[cfg_attr(not(windows), link(name = "opus"))]
 extern "C" {
     fn opus_decoder_create(fs: c_int, channels: c_int, error: *mut c_int) -> *mut OpusDecoderRaw;
     fn opus_decoder_destroy(st: *mut OpusDecoderRaw);
