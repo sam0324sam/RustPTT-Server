@@ -81,6 +81,25 @@ class CloudTest(unittest.TestCase):
             self.assertNotIn(v, shown)
             self.assertNotIn(v, " ".join(seen["argv"]))
 
+    def test_secret_scrubbed_before_truncation(self):
+        secret = "S3CRETKEYVALUE0123456789"
+        # the secret straddles the 200-char cut: a prefix of it must not survive either
+        body = secret + "y" * 190
+        api = cloud.Aliyun("r", {"ALIBABA_CLOUD_ACCESS_KEY_SECRET": secret},
+                           runner=lambda argv, **kw: CompletedProcess(argv, 1, "", err("Boom") + body))
+        with self.assertRaises(cloud.CloudError) as cm:
+            api.call("ecs", "X")
+        self.assertNotIn(secret[-6:], str(cm.exception))
+        self.assertNotIn(secret[-6:], cm.exception.message)
+
+    def test_missing_binary_is_config_error(self):
+        from rustptt_guard import config
+
+        def runner(argv, **kw):
+            raise FileNotFoundError(2, "no such file")
+        with self.assertRaises(config.ConfigError):
+            cloud.Aliyun("r", {}, runner=runner).call("ecs", "X")
+
 
 if __name__ == "__main__":
     unittest.main()

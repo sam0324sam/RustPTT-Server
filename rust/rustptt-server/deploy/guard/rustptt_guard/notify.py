@@ -21,8 +21,10 @@ class Notifier:
 
     def send(self, key, text, dedupe_s=1800) -> bool:
         try:
-            seen = json.loads(self.path.read_text()) if self.path.exists() else {}
-        except ValueError:
+            seen = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            seen = {}
+        if not isinstance(seen, dict):
             seen = {}
         now = self.clock()
         if now - seen.get(key, -dedupe_s - 1) < dedupe_s:
@@ -33,5 +35,8 @@ class Notifier:
             log.warning("telegram send failed (%s): %s", key, type(e).__name__)
             return False
         seen[key] = now
-        self.path.write_text(json.dumps(seen))
+        try:
+            self.path.write_text(json.dumps(seen))
+        except OSError as e:
+            log.warning("notify state not saved: %s", type(e).__name__)
         return True

@@ -3,6 +3,8 @@ import json
 import re
 import subprocess
 
+from .config import ConfigError
+
 
 class CloudError(Exception):
     def __init__(self, code, message=""):
@@ -64,9 +66,12 @@ class Aliyun:
             argv += [f"--{k}", str(v).lower() if isinstance(v, bool) else str(v)]
         try:
             r = self.runner(argv, capture_output=True, text=True, timeout=60, env=self.env)
+        except FileNotFoundError:
+            raise ConfigError(f"aliyun CLI not found: {self.binary}") from None
         except (subprocess.TimeoutExpired, OSError) as e:
             raise Transient(type(e).__name__, f"{product} {action}") from None
-        err = classify(r.returncode, r.stdout, r.stderr)
+        # scrub before classify() truncates, so a secret cut in half cannot leave a fragment
+        err = classify(r.returncode, self._scrub(r.stdout or ""), self._scrub(r.stderr or ""))
         if err:
             err.message = self._scrub(err.message)
             err.args = (self._scrub(str(err)),)

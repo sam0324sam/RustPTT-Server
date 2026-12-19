@@ -38,6 +38,15 @@ class NotifyTest(unittest.TestCase):
         # a failed send must not start the dedupe window
         self.assertTrue(self.make().send("k", "t"))
 
+    def test_notify_state_io_never_raises(self):
+        import os
+        import pathlib
+        n = notify.Notifier("TOK", "42", os.path.join(self.tmp.name, "missing-dir"),
+                            clock=lambda: 1.0, post=lambda url, data: self.posts.append(1))
+        self.assertTrue(n.send("k", "t"))  # unwritable state: still sent, no exception
+        pathlib.Path(self.tmp.name, "notify.json").write_text("[1, 2]")  # valid JSON, not a dict
+        self.assertTrue(self.make().send("k", "t"))
+
 
 if __name__ == "__main__":
     unittest.main()
