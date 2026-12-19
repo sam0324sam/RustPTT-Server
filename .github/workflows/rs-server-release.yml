@@ -74,7 +74,7 @@ jobs:
         run: rust/rustptt-server/deploy/vps/test/run-vps-sim.sh --bundle "rust/dist/$NAME.tar.gz" --server-password ci-test
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.arch }}
+          name: asset-linux-${{ matrix.arch }}
           path: rust/dist/${{ env.NAME }}.tar.gz
           if-no-files-found: error
 
@@ -101,7 +101,7 @@ jobs:
         run: rust/rustptt-server/deploy/windows/smoke-test.ps1 -Zip "rust/dist/$env:NAME.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-x86_64
+          name: asset-windows-x86_64
           path: rust/dist/${{ env.NAME }}.zip
           if-no-files-found: error
 
@@ -139,7 +139,7 @@ jobs:
           ls -l rust/dist
       - uses: actions/upload-artifact@v4
         with:
-          name: docker-amd64
+          name: asset-docker-amd64
           path: rust/dist/rustptt-server-${{ env.VERSION }}-docker-amd64.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -177,9 +177,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # Only the downloads; build-push-action also stores .dockerbuild records as artifacts.
       - uses: actions/download-artifact@v4
         with:
           path: assets
+          pattern: asset-*
           merge-multiple: true
       - name: Checksums and release notes
         run: |
