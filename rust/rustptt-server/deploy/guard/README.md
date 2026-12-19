@@ -18,7 +18,7 @@
     └── japan/state-seed.json
 ```
 
-檔案擁有者請設成 uid 1000（`chown -R 1000:1000 sites data`）。
+先建好目錄再設擁有者（uid 1000），否則 bind mount 會被建成 root、容器無法寫入：`mkdir -p sites data && chown -R 1000:1000 sites data`。
 
 `.env` 欄位（值一律放這裡，不要寫進 `sites/`、不要進 git）：
 
@@ -53,16 +53,26 @@ server_version = <伺服器版本，例如發行頁上的版本號>
 ```sh
 cd /vol2/1000/docker/rustptt-guard
 mkdir -p data/japan
-( umask 077 && ssh root@192.168.31.7 'cat /var/lib/rustptt-server/rustptt-server.json' > data/japan/state-seed.json )
+( umask 077 && ssh root@<測試機IP> 'cat /var/lib/rustptt-server/rustptt-server.json' > data/japan/state-seed.json )
 chmod 600 data/japan/state-seed.json
 ```
+
+## 3.5 確認能拉取映像
+
+CI 第一次發佈後，先在 NAS 確認拉得到：
+
+```sh
+docker pull ghcr.io/sam0324sam/rustptt-guard:latest
+```
+
+若出現 `denied`，到 GitHub 的套件設定（Package settings → Change visibility）把套件改成 Public，再重試。
 
 ## 4. 指令
 
 所有指令都在 NAS 的 `/vol2/1000/docker/rustptt-guard/` 下執行。
 
 ```sh
-docker compose pull                                  # 取得最新映像
+docker compose pull                                  # 取得最新映像（第一次見下方「確認能拉取映像」）
 docker compose run --rm rustptt-guard up japan       # 第一次建置：開機器、綁 EIP、安裝、還原種子
 docker compose up -d                                 # 開始看守（每 60 秒一輪）
 docker compose logs -f                               # 看日誌
@@ -75,8 +85,9 @@ docker compose run --rm rustptt-guard resume japan  # 恢復看守
 注意：
 
 - `watch` 只負責「重建」；必須先成功 `up` 過一次（記錄了已部署的實例），否則回報 `not-set-up` 而不動作。
+- 沒有在環境變數設定阿里雲金鑰時，`status` 也會以 1 結束（和其他指令一樣需要 `.env`）。
 - `up` 缺少 `data/japan/state-seed.json` 會直接停下來。
-- 容器有 healthcheck：`data/heartbeat` 3 分鐘內沒更新就是 unhealthy（啟動後 5 分鐘內不算，因為第一輪可能卡在長時間部署）。
+- 容器有 healthcheck：`data/heartbeat` 3 分鐘內沒更新就是 unhealthy（啟動後 5 分鐘內不算，因為第一輪可能卡在長時間部署）。單輪超過 3 分鐘（重建或 `redeploy`）也可能短暫顯示 unhealthy，不影響運作，也不會觸發重啟。
 - 阿里雲 API 暫時出錯、被限流時，那一輪不做任何動作（只有「明確回報沒有實例」才算實例不見）。
 
 ## 5. 旅程結束：先 `pause` 再釋放資源

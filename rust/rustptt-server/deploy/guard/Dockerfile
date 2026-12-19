@@ -1,5 +1,7 @@
 FROM debian:trixie-slim
 
+LABEL org.opencontainers.image.source="https://github.com/sam0324sam/RustPTT-Server"
+
 ARG ALIYUN_CLI_VERSION=3.7.0
 ARG ALIYUN_CLI_SHA256=cd58a8a081402a56503fabae97060687f282e131b2511d69125c01ba7d8a2dca
 

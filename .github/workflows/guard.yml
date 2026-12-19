@@ -12,6 +12,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: guard-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: ubuntu-latest
