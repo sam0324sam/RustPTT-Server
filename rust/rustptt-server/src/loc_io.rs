@@ -18,8 +18,11 @@
 //! rewrites `latest.json`. Startup goes through the same path. Errors are logged, never fatal.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +48,10 @@ const MAX_BUFFER: usize = 20_000;
 /// Files and members older than this many days are pruned.
 const RETAIN_DAYS: i64 = 14;
 const DAY_MS: i64 = 86_400_000;
+// Unix modes; on other systems (Windows) the files inherit the data directory's ACL.
+#[cfg(unix)]
 const DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
 /// How long dropping the writer waits for its thread to finish.
 const DROP_WAIT: Duration = Duration::from_secs(2);
@@ -168,20 +174,38 @@ pub fn load(dir: &Path, now_ms: i64) -> anyhow::Result<(LatestFile, Vec<(String,
 
 /// Create a file that must not exist yet with mode 0600 (chmod again so umask does not matter).
 fn create_private(path: &Path) -> io::Result<File> {
-    let f = OpenOptions::new().write(true).create_new(true).mode(FILE_MODE).open(path)?;
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    o.mode(FILE_MODE);
+    let f = o.open(path)?;
+    #[cfg(unix)]
     f.set_permissions(Permissions::from_mode(FILE_MODE))?;
     Ok(f)
 }
 
+/// fsync a directory so a new or renamed entry in it is durable. Unix only: Windows cannot open
+/// a directory as a file (File::open fails with "access denied"), and NTFS journals the entry.
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Append `text` (whole lines, each ending in `\n`) to `path`, creating it 0600, then fsync.
 /// A last line cut short (power loss) is closed first so the new rows stay parseable.
 fn append_text(dir: &Path, path: &Path, text: &str) -> io::Result<()> {
-    let mut f = OpenOptions::new().read(true).append(true).create(true).mode(FILE_MODE).open(path)?;
+    let mut o = OpenOptions::new();
+    o.read(true).append(true).create(true);
+    #[cfg(unix)]
+    o.mode(FILE_MODE);
+    let mut f = o.open(path)?;
     let meta = f.metadata()?;
+    #[cfg(unix)]
     if meta.permissions().mode() & 0o777 != FILE_MODE {
         f.set_permissions(Permissions::from_mode(FILE_MODE))?;
     }
@@ -591,10 +615,17 @@ impl Worker {
         let dir = self.dir();
         let marker = dir.join(MARKER);
         if let LocDir::Owned(_) = self.dir {
-            DirBuilder::new().recursive(true).mode(DIR_MODE).create(dir).context("create location dir")?;
-            let perms = fs::metadata(dir).context("stat location dir")?.permissions();
-            if perms.mode() & 0o777 != DIR_MODE {
-                fs::set_permissions(dir, Permissions::from_mode(DIR_MODE)).context("chmod location dir")?;
+            let mut b = DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            b.mode(DIR_MODE);
+            b.create(dir).context("create location dir")?;
+            #[cfg(unix)]
+            {
+                let perms = fs::metadata(dir).context("stat location dir")?.permissions();
+                if perms.mode() & 0o777 != DIR_MODE {
+                    fs::set_permissions(dir, Permissions::from_mode(DIR_MODE)).context("chmod location dir")?;
+                }
             }
             if !marker.exists() {
                 let id = format!("{:032x}\n", rand::random::<u128>());
@@ -679,6 +710,7 @@ mod tests {
     use super::*;
     use crate::location::{utc8_date, FixRow, LatestMember};
     use std::collections::HashSet;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -732,6 +764,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
@@ -758,8 +791,11 @@ mod tests {
         let store = new_store();
         let w = LocWriter::spawn_with_poll(LocDir::Owned(dir.clone()), store.clone(), NO_POLL);
         assert!(wait_until(|| w.is_disk_mode()));
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&dir.join(MARKER)), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&dir.join(MARKER)), 0o600);
+        }
         assert!(!std::fs::read(dir.join(MARKER)).unwrap().is_empty());
 
         let t = now();
@@ -770,8 +806,11 @@ mod tests {
         assert!(w.flush_blocking(WAIT));
         drop(w);
 
-        assert_eq!(mode(&dir.join(LATEST)), 0o600);
-        assert_eq!(mode(&jsonl(&dir, t)), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir.join(LATEST)), 0o600);
+            assert_eq!(mode(&jsonl(&dir, t)), 0o600);
+        }
         let (latest, rows) = load(&dir, now()).unwrap();
         assert_eq!(latest.members.len(), 1);
         let m = &latest.members[0];
