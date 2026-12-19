@@ -10,7 +10,7 @@
 #                     NAS_SSH (default "nas") and NAS_CONTAINER (default "rustptt-rs") pick
 #                     the source.
 # --ota-key FILE    (install.sh option) FILE is a public key file on this PC; it is copied over.
-# Other options go to install.sh, e.g. --server-password 5566, --no-firewall.
+# Other options go to install.sh, e.g. --server-password change-me, --no-firewall.
 # SSH_OPTS adds ssh/scp options for the VPS, e.g. SSH_OPTS="-o Port=2222 -i key".
 set -euo pipefail
 

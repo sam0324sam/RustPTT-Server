@@ -1,127 +1,358 @@
-# RustPTT-Server — RustPTT 對講機專用的 Mumble 伺服器
+# RustPTT-Server — RustPTT 對講機專用的純 Rust 語音伺服器
 
-> **RustPTT-Server** 是 [Mumble](https://github.com/mumble-voip/mumble) 伺服器（`mumble-server`，舊稱 Murmur）的衍生版本，
-> 專門搭配 Android 對講機客戶端 **[RustPTT](https://github.com/sam0324sam/RustPTT)** 使用。
-> 協定與原版完全相容：一般 Mumble 客戶端照樣能連；RustPTT 連上它則能用到伺服器端 AI 降噪與 4G 省電模式。
+**RustPTT-Server** 是 Android 對講機客戶端 **[RustPTT](https://github.com/sam0324sam/RustPTT)** 專用的語音伺服器。
+它以純 Rust 重寫，只實作 RustPTT 用到的 Mumble 1.2 協定子集（TLS 控制通道、OCB2 加密 UDP 語音、UDP 不通時改走 TCP），
+另外加上伺服器端 AI 降噪（[DPDFNet](https://github.com/ceva-ip/DPDFNet)）、4G 省電用的探測連線、
+經由心跳回報的定位、透過語音連線發送的 APK 更新，以及遠端收集日誌。
+它是一個單一執行檔，設計目標是 1 vCPU / 512 MB 的小型 VPS。
 
-最大的差別是**把 AI 降噪從手機搬到伺服器**：每位發話者的語音在伺服器上即時經過
-[DPDFNet](https://github.com/ceva-ip/DPDFNet)（Ceva 的串流式神經網路降噪，16 kHz）處理後再轉發，
-手機端只保留輕量的防風與限幅處理，因此低階對講機更省電、不發燙，所有收聽者聽到的都是同樣乾淨的聲音。
+程式碼在 [`rust/rustptt-server`](rust/rustptt-server)（降噪函式庫在 [`rust/rustptt-denoise`](rust/rustptt-denoise)）。
+這個儲存庫其餘部分是上游 [Mumble](https://github.com/mumble-voip/mumble) 的 C++ 原始碼，以及早期把降噪加進 `mumble-server`
+的 C++ 衍生版（`src/murmur`、`deploy/rustptt`、映像檔 `ghcr.io/sam0324sam/rustptt-server`）。它們只留作參考，已經不是部署中的產品；
+協定定義 [`src/Mumble.proto`](src/Mumble.proto) 仍由 Rust 伺服器編譯時使用。
 
 ---
 
 ## 與原版 Mumble Server 的差別
 
-| 項目 | 原版 Mumble Server | RustPTT-Server |
+| 項目 | 原版 Mumble Server（`mumble-server`／Murmur） | RustPTT-Server |
 | :--- | :--- | :--- |
-| **語音處理** | 只轉發，不碰語音內容 | 每位發話者：Opus 解碼（16 kHz）→ **DPDFNet 降噪** → 音量平衡 → 柔性限幅 → Opus 重新編碼（寬頻，32 kbps VBR + FEC）再轉發。Wi-Fi 的 UDP 與 4G 的 TCP 通道（UDPTunnel）都會處理 |
-| **即時性保護** | — | 以「處理時間超過音訊長度的累積量」判斷 CPU 是否跟不上；超過 100 ms 時，該段話剩下的部分跳過降噪（仍用同一個 Opus 編碼器，聲音不中斷、不跳動），下一段話自動恢復 |
-| **多人同時處理** | — | 依發話者分配到固定的工作執行緒（預設 = CPU 核心數，2–16 個），同一人的封包保證依序處理；每個佇列最多 64 包，過載時優先丟最舊的非結尾包；頻道裡沒人聽時直接略過降噪 |
-| **冷啟動** | — | 模型內嵌在執行檔裡，開機載入一次（約 0.1 秒）後由所有發話者共用，並預先建好 4 組發話者狀態，第一位發話者不用等 |
-| **封包順序防護** | 照收照轉 | 重複或過期的封包直接丟棄，不送給收聽者；超過 1.5 秒沒收到封包視為新的一段話，重置降噪狀態 |
-| **每段話的狀態重置** | — | 每段話結束（收到 Opus 結尾旗標）就把降噪模型的內部狀態還原成初始值，避免上一段話的聲音殘留到下一段（有回歸測試保護） |
-| **閒置逾時 `timeout`** | 預設 30 秒 | 預設 **600 秒**：RustPTT 在 4G 下改走 TCP 待機，心跳從 120 秒起依電信自動學習、最長 285 秒（= (600 − 30) / 2），以減少 4G 數據機被喚醒的次數 |
-| **心跳探測連線** | 未登入的連線送 Ping 會被忽略，10 秒後因握手逾時斷線 | 帶 `rustptt_probe` 旗標的 Ping 可保持一條**不登入、不進頻道**的探測連線，伺服器回覆並告知自己的 `timeout`；用戶端藉此在不影響主連線的情況下測出電信 NAT 能撐多久。全伺服器最多 64 條、每個 IP 最多 4 條，閒置超過 `timeout` 一樣會被清掉 |
-| **4G 待機喚醒** | 收到 UDP Ping 不改變語音通道 | 已驗證的 UDP Ping 會把該使用者的語音通道切回 UDP，讓從 TCP 待機醒來的手機按下 PTT 就能立刻走 UDP |
-| **Docker 映像檔** | `mumblevoip/mumble-server` | `ghcr.io/sam0324sam/rustptt-server`：可直接取代官方映像檔（同樣的 `/data` 與 `MUMBLE_CONFIG_*` 環境變數），內建 UDP 健康檢查；提供 `latest`（一般 x86-64，相容無 AVX 的 CPU）與 `avx2` 兩種版本 |
+| 實作 | C++／Qt，需 Qt、Protobuf、資料庫等函式庫 | 純 Rust（tokio），單一執行檔；Linux 發行版為 musl 靜態連結，不需任何執行期函式庫 |
+| 資源目標 | 一般伺服器 | 1 vCPU / 512 MB VPS（以此規格測試）；用 mimalloc，定位與日誌的磁碟 I/O 不在語音執行緒上做 |
+| 協定版本 | 1.5（含新版 protobuf UDP 格式） | 對外宣告 **1.2.5**：TLS 1.2/1.3 控制通道＋舊版 UDP 語音（OCB2-AES128），UDP 不通時走 TCP（UDPTunnel）。只支援 **Opus** |
+| 資料儲存 | SQLite／MySQL／PostgreSQL | **沒有資料庫**：一個 JSON 檔 `rustptt-server.json`（TLS 憑證、SuperUser 密碼雜湊、頻道樹） |
+| 使用者帳號 | 可註冊，以用戶端憑證辨識 | **不能註冊**，使用者只有名稱。**同名的新登入會踢掉舊連線**（像商用 PoC 對講機），被踢的一方收到原因，不會一直重連 |
+| 權限 | ACL、群組 | **沒有 ACL**：所有人可進任何頻道、說話、傳文字；只有 `SuperUser` 能建立／刪除頻道、移動別人 |
+| 管理方式 | 桌面版用戶端、ICE／gRPC、設定檔 | 用手機（RustPTT App）以 `SuperUser` 登入管理；沒有 ICE／gRPC 或其他管理介面 |
+| 語音處理 | 只轉發 | 每位發話者經 **DPDFNet 降噪**後重新編碼再轉發（見〈伺服器端降噪〉） |
+| 閒置逾時 `timeout` | 預設 30 秒 | 預設 **600 秒**（最小 30）；未登入的連線 10 秒後斷線 |
+| 探測連線 | 未登入連線的 Ping 被忽略 | 帶 `rustptt_probe` 的 Ping 可保持一條**不登入**的探測連線，回覆中附上伺服器的 `timeout` |
+| 4G 待機喚醒 | — | 收到任何驗證過的 UDP 封包就把該使用者的下行語音切回 UDP；改送 TCP 語音則切回 TCP |
+| 定位 | — | 定位點與裝置狀態跟著心跳 Ping 上傳；手機開地圖時訂閱即時更新 |
+| APK 更新 | — | 透過同一條 Mumble 連線發送 APK，可續傳、sha256 驗證；Linux 安裝可讓 CI 用受限 SSH 推送新版 |
+| 日誌 | — | 對講機可上傳日誌，管理者可遠端要求某台上傳 |
+| 設定 | `mumble-server.ini`，Docker 版用 `MUMBLE_CONFIG_*` | **只用環境變數**，沿用 `MUMBLE_CONFIG_*` 名稱的子集（見〈設定〉） |
 
-只改了 `mumble-server`；圖形客戶端、Overlay、外掛等其他原版元件都沒有改，也不在映像檔裡。
+### 一般 Mumble 用戶端能用什麼
+
+桌面版或其他 Mumble 用戶端（1.2.4 以上，支援 Opus）可以連上，但只有基本對講功能：
+
+| 可以 | 不行（伺服器忽略或沒有實作） |
+| :--- | :--- |
+| 連線（自簽憑證，第一次會提示）、伺服器密碼 | 註冊帳號、用憑證辨識身分 |
+| 看頻道與線上使用者、切換頻道 | ACL／群組編輯、封鎖名單、管理員靜音／拒聽／踢人 |
+| 在目前頻道按講、自我靜音／拒聽、回音測試（loopback） | 悄悄話／喊話（Whisper／Shout、VoiceTarget）、頻道監聽、優先發言 |
+| 傳文字給使用者或頻道（最長 5000 字，不能傳圖片） | 傳文字給「頻道及子頻道」（tree）、使用者頭像與備註、使用者統計資訊 |
+| 以 `SuperUser` 登入：建立／刪除頻道、移動他人 | 頻道改名、搬移、說明、連結、暫時頻道 |
+| 伺服器清單的 UDP Ping（人數、上限） | CELT／Speex、外掛資料、Context action、錄音旗標 |
+
+位置音訊資料（positional audio）會原樣轉發，伺服器不解讀。定位、OTA、日誌這些擴充只對宣告自己是 RustPTT 的用戶端生效。
+
+### RustPTT 協定擴充
+
+都加在 [`src/Mumble.proto`](src/Mumble.proto)，一般用戶端不會送出也會忽略：
+
+| 位置 | 欄位／訊息 | 用途 |
+| :--- | :--- | :--- |
+| `Authenticate` 欄位 100 | `rustptt_role` | 0 = 一般用戶端、1 = 對講機、2 = 手機 |
+| `Ping` 欄位 100、101 | `rustptt_probe`、`rustptt_timeout_s` | 探測連線；伺服器回覆附上 `timeout` 秒數 |
+| `Ping` 欄位 102–104 | `rustptt_fixes`、`rustptt_health`、`rustptt_fix_ack` | 心跳帶定位點與裝置狀態；回覆帶已收下的最大序號 |
+| TCP 訊息類型 100 | `RustpttLocation` | `SUBSCRIBE`／`UNSUBSCRIBE`／`LOCATE_NOW`（手機）、`SNAPSHOT`／`UPDATE`／`REPORT_NOW`（伺服器） |
+| TCP 訊息類型 101 | `RustpttOta` | `CHECK`／`GET` → `INFO`／`DATA`／`ERROR` |
+| TCP 訊息類型 102 | `RustpttLog` | `UPLOAD`／`ACK`、伺服器發出的 `REQUEST` |
+
+### 探測連線與 600 秒逾時
+
+RustPTT 在行動網路下改走 TCP 待機，並依電信自動學習心跳間隔，以減少 4G 數據機被喚醒的次數。
+它另開一條只送 `rustptt_probe` Ping 的探測連線，測出電信 NAT 能讓閒置連線撐多久，而不影響主連線。
+伺服器回覆時告知自己的 `timeout`，用戶端據此決定心跳上限，所以 `timeout` 要夠大（RustPTT 需要 ≥ 270 秒；預設 600）。
+探測連線全伺服器最多 64 條、每個 IP 最多 4 條，閒置超過 `timeout` 一樣會被清掉。
+代價是：手機突然斷網時，伺服器最多要 `timeout`（10 分鐘）才會把它移出頻道。
+
+### 定位（經由心跳）
+
+* 對講機與手機（角色 1、2）把定位點（`seq`、時間、緯經度、誤差、高度、來源）與裝置狀態（電量、充電、RTT、重連次數、心跳間隔等）放在心跳 `Ping` 裡；
+  伺服器回覆 `rustptt_fix_ack`，用戶端據此清掉已送出的點。一般心跳（沒帶定位）不會碰到定位資料。
+* 限制：每次心跳最多處理 50 點；每人每 10 分鐘最多收 300 點；每人每天保留 2,000 點；最多 200 人；
+  比伺服器時鐘快 10 分鐘以上或超過 7 天的點不收。
+* 手機（角色 2）開地圖時送 `SUBSCRIBE`（可帶 `since_ms` 只取較新的點），伺服器分批回 `SNAPSHOT`（每批 ≤ 256 KiB），
+  之後有新位置就推 `UPDATE`（每人每秒最多一次，期間的更新會合併）。使用者上線／離線也會推送。
+* `LOCATE_NOW`：手機要求所有在線的對講機與手機立刻定位回報，伺服器發 `REPORT_NOW` 給它們。全伺服器 **60 秒冷卻**，冷卻內的要求直接忽略。
+* 存檔：定位目錄下的 `YYYY-MM-DD.jsonl`（以定位點的 UTC+8 日期分檔）與每人最後狀態 `latest.json`（最多每 5 秒寫一次），保留 14 天。
+  所有檔案 I/O 在獨立執行緒上做，失敗只記 log，不影響語音。
+* **標記檔 `.rustptt-locations`**：只有目錄裡有這個檔案時才寫入。沒設定 `RUSTPTT_LOCATION_DIR` 時用 `<資料目錄>/locations`，伺服器自己建立標記檔；
+  有設定（例如另一顆雲端硬碟）時，伺服器**絕不**自己建立標記檔，找不到就改為只存記憶體（最多 20,000 行），每 30 秒再檢查，硬碟掛回後自動接手並補寫。
+
+### APK 更新（OTA）
+
+* 伺服器只讀取 OTA 目錄裡的 `latest.apk` 與 `latest.json`（`version_code`、`version_name`、`sha256`、`size`），
+  確認 APK 的大小與 sha256 都符合後才提供；不符或只有其中一個檔案時不提供並警告。每 30 秒檢查一次檔案是否變動。
+* 對講機與手機（角色 1、2）送 `CHECK` 得到 `INFO`；送 `GET`（帶 sha256 與 offset）後伺服器從 offset 一路送 `DATA` 到檔尾，每則 256 KiB。
+  斷線後用同一個 sha256 與已收到的位元組數再 `GET` 即可**續傳**；版本已換掉時回 `ERROR changed`。
+* Linux 安裝可選擇建立受限 SSH 帳號，讓 CI 推送新 APK（見〈更新 APK〉）。
+
+### 遠端日誌
+
+* 對講機與手機上傳的日誌存成 `<資料目錄>/logs/<名稱>/<日期>/<時分秒>-<原因>.log.gz`（UTC+8）。
+* 限制：單則 ≤ 900 KiB；每人每小時 12 則、全伺服器每小時 120 則；保留 14 天；總量上限 500 MB，超過從最舊的刪。
+* 管理者執行 `rustptt-server request-log <名稱>` 留下請求，對方在線時伺服器發 `REQUEST` 要它上傳；請求保留 24 小時。
 
 ---
 
-## 降噪架構
+## 伺服器端降噪
 
 ```
 發話手機 ──Opus──▶ RustPTT-Server ──Opus──▶ 收聽手機
-                     │
-                     ├─ Opus 解碼（16 kHz；手機照常送收 48 kHz Opus，不必改）
-                     ├─ DPDFNet baseline（每 10 ms 一個處理單位，延遲 20 ms）
-                     ├─ 音量平衡（只在有人聲時調整，目標約 -18 dBFS，最多放大約 +9 dB）
-                     ├─ -1 dBFS 柔性限幅
-                     └─ Opus 重新編碼（寬頻、32 kbps VBR、內建 FEC、5% 掉包預估）
+                     ├─ Opus 解碼（16 kHz）
+                     ├─ DPDFNet baseline（每 10 ms 一個處理單位，演算法延遲 20 ms）
+                     ├─ 音量平衡（只在有人聲時調整，目標約 -18 dBFS）＋柔性限幅
+                     └─ Opus 重新編碼（16 kHz、預設 32 kbps VBR、內建 FEC、5% 掉包預估）
 ```
 
-* 程式碼：Rust 函式庫 [`rust/rustptt-denoise`](rust/rustptt-denoise)（C 介面見 [`include/rustptt_denoise.h`](rust/rustptt-denoise/include/rustptt_denoise.h)），由 `src/murmur/Server.cpp` 的 `DenoiseWorkerPool` 呼叫。
-* 編譯時以 CMake 選項 `-DRUSTPTT_SERVER_DENOISE=ON` 開啟；不開就是原版 Mumble 的行為。
-* 執行時可用 `RUSTPTT_DENOISE_ENABLED=false` 關閉，伺服器會改回原封不動轉發。
+* UDP 與 TCP（UDPTunnel）的語音都會處理；頻道裡沒人在聽時跳過降噪。
+* 依發話者分到固定的工作執行緒（預設 = CPU 核心數，限 2–16），同一人的封包依序處理；每個佇列最多 64 包，滿了丟最舊的非結尾包。
+* 處理時間累積落後超過 100 ms 時，該段話剩下的部分改為不降噪（仍用同一個編碼器，聲音不中斷），下一段話恢復。
+* 重複或過期的封包丟棄；每段話結束或間隔超過 1.5 秒就重置模型狀態。
+* 模型 `dpdfnet_baseline.onnx` 編進執行檔，以 [tract](https://github.com/sonos/tract) 執行，啟動時載入一次（約 0.1 秒）。
+* 每段話結束會印一行 `[rustptt-denoise] utterance: packets=… proc_avg=… debt_max=… bypassed=…`；`bypassed` 不是 0 代表 CPU 跟不上。
 
-### 為什麼用 DPDFNet baseline
+為什麼選 DPDFNet baseline（16 kHz）：以雪場實錄（風聲、雪板聲、人聲）經同樣的 Opus 路徑比較，用 DNSMOS 評分（1–5 分），
+單核成本量測於雲端 AMD EPYC 7763（每 10 ms）：
 
-原本用 DeepFilterNet3（48 kHz，衰減上限 30 dB）。拿北海道雪場的三段實錄（風聲、雪板聲、人聲），
-以同樣的 Opus 編解碼路徑比較，並用 DNSMOS（微軟的無參考語音品質模型，1–5 分）評分：
-
-| 版本 | OVRL（三段平均） | 單核成本（雲端 AMD EPYC 7763，每 10 ms） |
+| 版本 | OVRL（三段平均） | 單核成本 |
 | :--- | :--- | :--- |
 | 原音（只經 Opus） | 1.29 | — |
-| DeepFilterNet3 | 1.78 | 約 620 µs（約 6% CPU／每位發話者） |
-| DPDFNet-2 48 kHz | 2.14 | 約 5150 µs（約 51%，1 vCPU 的 VPS 跑不動） |
-| **DPDFNet baseline（16 kHz）** | **2.32** | 約 900 µs（約 9%） |
+| DeepFilterNet3 | 1.78 | 約 620 µs |
+| DPDFNet-2 48 kHz | 2.14 | 約 5150 µs（1 vCPU 跑不動） |
+| **DPDFNet baseline 16 kHz** | **2.32** | 約 900 µs |
 
-DPDFNet baseline 的背景噪音幾乎完全消失，人聲也最完整，CPU 成本仍可接受，因此直接取代 DeepFilterNet3（不提供切換）。
-對講機語音只需要 8 kHz 以內的頻寬，16 kHz 取樣不影響清晰度。
-
-* 模型檔 [`rust/rustptt-denoise/models/dpdfnet_baseline.onnx`](rust/rustptt-denoise/models) 編進執行檔，來源版本、SHA-256 與授權見同目錄的 README。
-* 以 [tract](https://github.com/sonos/tract) 執行；輸出與官方 onnxruntime 參考實作比對一致（`examples/enhance_raw.rs` 對 `tools/dpdfnet_file.py`）。
-* 在 GitHub Actions 單核量測成本：[`.github/workflows/denoise-bench.yml`](.github/workflows/denoise-bench.yml)。
+對講機語音只需要 8 kHz 以內的頻寬，16 kHz 取樣不影響清晰度。成本依 CPU 而異，部署到新機器後請先看 log 的 `proc_avg` 與 `bypassed`。
 
 ---
 
-## 部署（Docker Compose）
+## 安裝
+
+到 [Releases](https://github.com/sam0324sam/RustPTT-Server/releases)（標籤 `server-v<版本>`）下載：
+
+| 檔案 | 用途 |
+| :--- | :--- |
+| `rustptt-server-<ver>-linux-x86_64.tar.gz` | Linux x86-64，靜態執行檔＋`install.sh`（systemd） |
+| `rustptt-server-<ver>-linux-aarch64.tar.gz` | Linux ARM64，同上 |
+| `rustptt-server-<ver>-windows-x86_64.zip` | Windows：`rustptt-server.exe`＋`start.bat` |
+| `rustptt-server-<ver>-docker-amd64.tar.gz` | Docker 映像檔（`docker load` 用，給連不到 ghcr.io 的環境） |
+| `SHA256SUMS` | 以上檔案的 sha256 |
+
+不論哪種方式，都要開放 **TCP 與 UDP 64738**（雲端主機還要在安全群組開放）。
+
+### Linux（systemd）
+
+在 Debian 13 上測試（其他 systemd 發行版未測）。以 root 執行：
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf rustptt-server-<ver>-linux-x86_64.tar.gz
+cd rustptt-server-<ver>-linux-x86_64        # 解開後含 rustptt-server 的資料夾
+./install.sh --server-password change-me
+```
+
+`install.sh` 會：安裝 `/usr/local/bin/rustptt-server`；建立系統帳號 `rustptt` 與強化過的 `rustptt-server.service`；
+寫入設定檔 `/etc/rustptt-server/rustptt-server.env`（0600）；狀態放在 `/var/lib/rustptt-server`；
+沒有 swap 時建立 1 GB swap 檔；journald 上限 200 MB；並安裝 nftables 防火牆 `rustptt-firewall.service`
+（**入站只放行 ssh 與伺服器埠**；機器上有其他服務時加 `--no-firewall`）。
+
+常用選項（`./install.sh --help` 看全部）：
+
+| 選項 | 說明 |
+| :--- | :--- |
+| `--server-password PW` | 用戶端加入所需的密碼 |
+| `--port N` | TCP／UDP 埠（預設 64738，只在第一次安裝有效） |
+| `--state FILE` | 匯入另一台伺服器的 `rustptt-server.json`（保留同一張憑證、SuperUser 密碼與頻道） |
+| `--swap-mb N` | swap 大小（預設 1024，0 = 不建立） |
+| `--data-disk ID_OR_DEV` | 定位歷史放另一顆硬碟（阿里雲磁碟 ID 或 `/dev` 路徑），掛在 `/var/lib/rustptt-locations` |
+| `--format-new-disk` | 允許格式化 `--data-disk`（只限完全空白的硬碟） |
+| `--ota-key FILE` | 建立 CI 推送 APK 用的受限 SSH 帳號（見〈更新 APK〉） |
+
+再執行一次 `install.sh` 就是升級：執行檔與 unit 檔會更新並重新啟動，設定檔、狀態、硬碟與 OTA 設定都保留。
+
+```bash
+systemctl status rustptt-server
+journalctl -u rustptt-server -f        # 即時 log（含降噪統計）
+nano /etc/rustptt-server/rustptt-server.env && systemctl restart rustptt-server
+```
+
+從開發機打包並部署到 VPS（`package.sh`、`deploy.sh`）、資料碟、NAS 測試 VM 等細節見
+[`rust/rustptt-server/deploy/vps/README.md`](rust/rustptt-server/deploy/vps/README.md)。
+
+### Windows
+
+Windows 10／11 與 Windows Server（x64）。執行檔已靜態連結 C 執行階段，不必另裝 Visual C++ 可轉散發套件；降噪一樣內建。
+
+1. 把 `rustptt-server-<ver>-windows-x86_64.zip` 解壓到固定位置，例如 `C:\RustPTT-Server\`。
+2. 用記事本打開 `start.bat`，填入伺服器密碼（`MUMBLE_CONFIG_SERVERPASSWORD`）與 SuperUser 密碼（`MUMBLE_SUPERUSER_PASSWORD`），存檔後雙擊執行；
+   視窗出現 `listening` 就是好了。資料預設放在 `start.bat` 旁邊的 `data` 資料夾（升級時保留它）。
+   SuperUser 密碼設定一次、啟動過後就可以清空，伺服器只保存雜湊。
+3. 防火牆開放 TCP 與 UDP 64738（系統管理員 PowerShell；在路由器後面也要轉發這兩個埠）：
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "RustPTT-Server TCP" -Direction Inbound -Protocol TCP -LocalPort 64738 -Action Allow
+   New-NetFirewallRule -DisplayName "RustPTT-Server UDP" -Direction Inbound -Protocol UDP -LocalPort 64738 -Action Allow
+   ```
+
+4. 開機自動啟動：`rustptt-server.exe` 是主控台程式、不是 Windows 服務，改用工作排程器以 SYSTEM 身分執行
+   `start.bat /log`（輸出寫到 `data\server.log`，不開視窗）。完整指令見 zip 裡的 `README-windows.txt`。
+5. 升級：停止伺服器，換掉 `rustptt-server.exe`，再啟動；`data` 資料夾與 `start.bat` 的設定都保留。
+
+Windows 版沒有 CI 推送 APK 的 SSH 接收程式，APK 要自己放進 OTA 目錄（見〈更新 APK〉）。
+
+### Docker
+
+映像檔 `ghcr.io/sam0324sam/rustptt-server-rs:latest`（linux/amd64、linux/arm64），以 uid 10000 執行，資料在 `/data`：
 
 ```yaml
 services:
-  mumble-server:
-    image: ghcr.io/sam0324sam/rustptt-server:latest   # CPU 支援 AVX2 可改用 :avx2
-    container_name: mumble-server
+  rustptt-server:
+    image: ghcr.io/sam0324sam/rustptt-server-rs:latest
+    container_name: rustptt-server
     restart: unless-stopped
     ports:
       - "64738:64738/tcp"
       - "64738:64738/udp"
     environment:
       - TZ=Asia/Taipei
-      - MUMBLE_SUPERUSER_PASSWORD=change-me     # 請改掉，或改放在 .env
-      - MUMBLE_CONFIG_TIMEOUT=600               # RustPTT 4G 心跳上限 = (timeout − 30) / 2；需 >= 270
+      - MUMBLE_CONFIG_SERVERPASSWORD=change-me
+      - MUMBLE_SUPERUSER_PASSWORD=change-me     # 或改放在 .env
+      - MUMBLE_CONFIG_TIMEOUT=600
       - RUSTPTT_DENOISE_ENABLED=true
     volumes:
-      - ./data:/data
+      - ./data:/data                            # 需讓 uid 10000 可寫：sudo chown 10000 ./data
 ```
 
-更多說明（從官方映像檔切換、4G 省電的取捨）見 [`deploy/rustptt/README.md`](deploy/rustptt/README.md)。
+映像檔內建 UDP 健康檢查（需 `MUMBLE_CONFIG_ALLOWPING` 保持開啟）。
 
-### 環境變數
+**連不到 ghcr.io 時（例如中國大陸）**：從 Releases 下載 `rustptt-server-<ver>-docker-amd64.tar.gz`，複製到主機後載入：
+
+```bash
+docker load -i rustptt-server-<ver>-docker-amd64.tar.gz
+# 載入後的標籤是 ghcr.io/sam0324sam/rustptt-server-rs:<ver>，compose 的 image 改成這個
+docker compose up -d
+```
+
+從官方 `mumble-server` 映像檔換過來時請注意：舊的資料庫（頻道、註冊使用者）不會被讀取，伺服器會在 `/data` 產生新的憑證與 `rustptt-server.json`。
+
+---
+
+## 設定
+
+所有設定都是環境變數（Linux 安裝寫在 `/etc/rustptt-server/rustptt-server.env`）。`MUMBLE_CONFIG_` 後面的名稱不分大小寫、底線會被忽略
+（`MUMBLE_CONFIG_SERVER_PASSWORD` 等同 `MUMBLE_CONFIG_SERVERPASSWORD`）。
 
 | 變數 | 預設值 | 說明 |
 | :--- | :--- | :--- |
-| `RUSTPTT_DENOISE_ENABLED` | `true` | `false` / `0` / `off` 關閉降噪，改回直接轉發 |
-| `RUSTPTT_DENOISE_BITRATE` | `32000` | 重新編碼的 Opus 位元率（12000–96000 bps） |
-| `RUSTPTT_DENOISE_WORKERS` | CPU 核心數 | 降噪工作執行緒數（1–32） |
-| `MUMBLE_CONFIG_*` | — | 與官方映像檔相同：任何 `mumble_server_config.ini` 的設定都能用環境變數指定 |
+| `MUMBLE_CONFIG_PORT` | `64738` | TCP 與 UDP 使用同一個埠 |
+| `MUMBLE_CONFIG_HOST` | `0.0.0.0` | 綁定的位址（單一位址） |
+| `MUMBLE_CONFIG_TIMEOUT` | `600` | 閒置逾時（秒），至少 30；RustPTT 需要 ≥ 270 |
+| `MUMBLE_CONFIG_USERS` | `100` | 同時在線上限 |
+| `MUMBLE_CONFIG_BANDWIDTH` | `558000` | 每人頻寬（bit/s），只告知用戶端，伺服器不強制 |
+| `MUMBLE_CONFIG_WELCOMETEXT` | 空 | 歡迎訊息 |
+| `MUMBLE_CONFIG_SERVERPASSWORD` | 空（不需密碼） | 加入伺服器的密碼（SuperUser 不用這個） |
+| `MUMBLE_CONFIG_ALLOWPING` | 開啟 | 回應伺服器清單的 UDP Ping；設定時只有 `1`／`true`／`yes` 算開啟 |
+| `MUMBLE_SUPERUSER_PASSWORD` | — | 設定後**每次啟動**都重設 SuperUser 密碼（以 PBKDF2-SHA384 雜湊存檔）；從沒設定過則無法以 SuperUser 登入 |
+| `RUSTPTT_DATA_DIR` | `/data` | 資料目錄（Docker 映像檔為 `/data`，Linux 安裝為 `/var/lib/rustptt-server`） |
+| `RUSTPTT_LOCATION_DIR` | `<資料目錄>/locations` | 定位歷史目錄；有設定時必須已有 `.rustptt-locations` 標記檔才會寫入 |
+| `RUSTPTT_OTA_DIR` | `<資料目錄>/ota` | APK 更新目錄（伺服器只讀） |
+| `RUSTPTT_DENOISE_ENABLED` | `true` | `false`／`0`／`off`／`no` 關閉降噪，改為原封不動轉發 |
+| `RUSTPTT_DENOISE_BITRATE` | `32000` | 降噪後重新編碼的位元率（12000–96000） |
+| `RUSTPTT_DENOISE_WORKERS` | `0` | 降噪執行緒數；0 = CPU 核心數（限 2–16），最多 32 |
+| `RUSTPTT_LOG` | `info` | log 層級（`tracing` 的 filter 語法，例如 `debug`） |
 
-伺服器 log 每段話結束會印一行 `[rustptt-denoise] utterance: packets=… proc_avg=… debt_max=… bypassed=…`，
-可以用來確認 CPU 是否跟得上（`bypassed` 不是 0 代表那段話有部分跳過降噪）。
+**會被忽略**（啟動時記一行 log，不會報錯）：`AUTOBANATTEMPTS`、`AUTOBANTIMEFRAME`、`AUTOBANTIME`、`REMEMBERCHANNEL`、`BONJOUR`、
+`LISTENERSPERCHANNEL`、`LISTENERSPERUSER`、`DATABASE`、`ICE`、`REGISTERNAME`、`REGISTERPASSWORD`、`REGISTERURL`、`REGISTERHOSTNAME`、
+`MESSAGELIMIT`、`MESSAGEBURST`、`OPUSTHRESHOLD`、`CERTREQUIRED`、`SENDVERSION`、`SUGGESTVERSION`、`SUGGESTPOSITIONAL`、
+`SUGGESTPUSHTOTALK`、`LOGDAYS`、`DEFAULTCHANNEL`、`USERNAME`、`CHANNELNAME`。其他不認得的 `MUMBLE_CONFIG_*` 會記一行警告。
 
----
+固定不可調：登入前 10 秒逾時、探測連線上限（64／每 IP 4）、`LOCATE_NOW` 60 秒冷卻、日誌與定位的各項上限。
 
-## 自行編譯
+### 資料目錄
 
-推送到 `master` 時，GitHub Actions（[`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml)）會自動編譯並發布兩種映像檔到 GHCR。本機編譯：
+| 路徑 | 內容 |
+| :--- | :--- |
+| `rustptt-server.json` | TLS 憑證與私鑰、SuperUser 密碼雜湊、頻道樹（每次變更時原子寫入）。**換主機時帶著它**，用戶端才會看到同一個伺服器身分 |
+| `locations/` | `.rustptt-locations`、`YYYY-MM-DD.jsonl`、`latest.json`（設定 `RUSTPTT_LOCATION_DIR` 時改到該目錄） |
+| `ota/` | `latest.apk`、`latest.json`（設定 `RUSTPTT_OTA_DIR` 時改到該目錄） |
+| `logs/<名稱>/<日期>/` | 上傳的日誌 `*.log.gz` |
+| `requests/` | 等待送出的遠端日誌請求 |
 
-```bash
-# Docker 映像檔（需 BuildKit）
-docker build -t rustptt-server .
-docker build --build-arg RUST_TARGET_CPU=x86-64-v3 -t rustptt-server:avx2 .
+### 更新 APK
 
-# 只跑降噪函式庫的測試（需要 libopus-dev 與 pkg-config）
-cargo test --release --manifest-path rust/rustptt-denoise/Cargo.toml
+把新版放進 OTA 目錄，**先放 `latest.apk`，再放 `latest.json`**：
+
+```json
+{"version_code": 1234567, "version_name": "1.2.3", "sha256": "<APK 的 sha256，小寫 hex>", "size": 12345678}
 ```
 
-不使用 Docker 時，先編出 `librustptt_denoise.so`，再照原版方式編 Mumble，並加上
-`-DRUSTPTT_SERVER_DENOISE=ON -DRUSTPTT_DENOISE_LIB=<.so 路徑>`。原版的編譯說明見 [docs/dev/build-instructions](docs/dev/build-instructions/README.md)。
+伺服器 30 秒內會驗證並在 log 印出 `ota: offering <version_name> (<size> bytes)`；對講機與手機下次檢查時就會下載。
+
+Linux 安裝可讓 CI 自動推送：`./install.sh --ota-key ota_key.pub` 會建立鎖住密碼的帳號 `rustptt-ota`，
+其 `authorized_keys` 以 `restrict,command=…` 限定只能執行 `rustptt-ota-receive`。它從 stdin 收一個只含 `latest.apk` 與 `latest.json` 的 tar（≤ 128 MiB），
+在暫存目錄驗證大小與 sha256 後才換上；任何錯誤都保留舊檔。OTA 目錄改為 `/var/lib/rustptt-ota`。手動推送：
+
+```bash
+tar -cf - latest.apk latest.json | ssh -i ota_key rustptt-ota@<伺服器> update     # 成功印出 ok <version_name> <sha256>
+```
+
+CI 需要的 secrets（`OTA_SSH_KEY`、`OTA_TARGETS`、`OTA_KNOWN_HOSTS`）見 [`deploy/vps/README.md`](rust/rustptt-server/deploy/vps/README.md)。
+使用這個帳號前，請先把 sshd 設成只接受金鑰登入。
+
+### 收日誌
+
+```bash
+# Linux 安裝（需要和伺服器相同的環境變數）
+sudo sh -c 'set -a; . /etc/rustptt-server/rustptt-server.env; exec /usr/local/bin/rustptt-server request-log <名稱>'
+sudo ls -lR /var/lib/rustptt-server/logs/<名稱>
+sudo zcat /var/lib/rustptt-server/logs/<名稱>/<日期>/*.log.gz | less
+
+# Docker
+docker exec rustptt-server rustptt-server request-log <名稱>
+```
+
+Windows 則在設好相同 `RUSTPTT_DATA_DIR` 的命令提示字元執行 `rustptt-server.exe request-log <名稱>`。
+請求在對方上線前保留 24 小時；日誌檔名稱一律用小寫。
 
 ---
 
-## 上游與授權
+## 從原始碼編譯
 
-* 上游專案：[mumble-voip/mumble](https://github.com/mumble-voip/mumble)。原版的使用說明、設定與編譯文件請參考 [Mumble 官網](https://www.mumble.info/documentation/)；問題回報請分清楚是原版還是本衍生版的功能。
-* Mumble 原始碼沿用原專案授權，詳見 [LICENSE](LICENSE)。
-* 降噪模型：[DPDFNet](https://github.com/ceva-ip/DPDFNet)（Ceva, Inc.，Apache-2.0，授權全文見 [`rust/rustptt-denoise/models/LICENSE-DPDFNet`](rust/rustptt-denoise/models/LICENSE-DPDFNet)），以 [tract](https://github.com/sonos/tract)（MIT / Apache-2.0）執行。
+需要 Rust stable；降噪功能需要 libopus（Debian：`libopus-dev`）。`build.rs` 會用 protox 編譯 `src/Mumble.proto`，不需要 `protoc`，
+但必須在完整的儲存庫裡編譯。
+
+```bash
+cd rust/rustptt-server
+cargo build --release --features denoise     # 不加 --features denoise 則沒有降噪，只轉發語音
+cargo test --features denoise
+```
+
+Linux 靜態執行檔（musl，靜態連結 libopus）在 Docker 容器裡編譯，產物都放在固定的 Docker volume，不寫進工作目錄：
+
+```bash
+rust/cargo-linux.sh rustptt-server build --release --locked --features denoise --target x86_64-unknown-linux-musl
+rust/rustptt-server/deploy/vps/package.sh     # 打包成 VPS 安裝包（rust/dist/）
+```
+
+Docker 映像檔（在儲存庫根目錄執行）：
+
+```bash
+docker build -f rust/rustptt-server/Dockerfile -t rustptt-server-rs .
+```
+
+推送到 `master` 時，GitHub Actions（[`.github/workflows/rs-server.yml`](.github/workflows/rs-server.yml)）會跑測試、建 VPS 安裝包並發布映像檔到 GHCR。
+
+---
+
+## 授權
+
+* RustPTT-Server（`rust/rustptt-server`）衍生自 [Mumble](https://github.com/mumble-voip/mumble)，採 **BSD-3-Clause**，見 [LICENSE](LICENSE)。
+  儲存庫中的 Mumble C++ 原始碼沿用原專案授權。
+* 降噪模型：[DPDFNet](https://github.com/ceva-ip/DPDFNet)（Ceva, Inc.，Apache-2.0），來源版本、SHA-256 與授權見
+  [`rust/rustptt-denoise/models/README.md`](rust/rustptt-denoise/models/README.md) 與 [`LICENSE-DPDFNet`](rust/rustptt-denoise/models/LICENSE-DPDFNet)；
+  以 [tract](https://github.com/sonos/tract)（MIT／Apache-2.0）執行。
+* 問題回報請註明是 RustPTT-Server，而不是原版 Mumble。

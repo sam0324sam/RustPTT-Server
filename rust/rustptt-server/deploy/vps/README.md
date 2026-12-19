@@ -27,7 +27,7 @@ rust/rustptt-server/deploy/vps/package.sh
 # 2. First install. --state-from-nas copies the live certificate, SuperUser hash and
 #    channels from the NAS container straight to the VPS, so clients keep the same server
 #    identity and admin password. The state is never written on this PC.
-rust/rustptt-server/deploy/vps/deploy.sh --state-from-nas --server-password 5566 root@VPS_IP
+rust/rustptt-server/deploy/vps/deploy.sh --state-from-nas --server-password change-me root@VPS_IP
 
 # 3. Later upgrades: rebuild, then deploy without options (settings and state are kept)
 rust/rustptt-server/deploy/vps/deploy.sh --build root@VPS_IP
