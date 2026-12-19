@@ -57,7 +57,7 @@
 
 | Name | Value | Where |
 | :--- | :--- | :--- |
-| Failed-auth limit / window / ban | 5 failures / 600 s / 600 s per IP key | `Config.auth_fail_limit`, `auth_fail_window`, `auth_ban` |
+| Failed-auth limit / window / ban | 10 failures / 600 s / 300 s per IP key (controller ruling R3: CGNAT) | `Config.auth_fail_limit`, `auth_fail_window`, `auth_ban` |
 | Throttle map size | 4096 IP keys, oldest evicted | `guard::AUTH_THROTTLE_MAX_IPS` |
 | Pre-auth connections per IP key | 8 (TLS handshake + not yet authenticated or probe) | `Config.max_preauth_per_ip` |
 | IP key | IPv4 address; IPv4-mapped IPv6 → IPv4; other IPv6 → its /64 | `guard::ip_key` |
@@ -221,9 +221,9 @@ git commit -m "fix(rs-server): seed the UDP replay window so the first packet af
   - `#[derive(Default)] pub struct LogGate`:
     - `pub fn allow(&mut self, now: Instant, every: Duration) -> Option<u32>`: `Some(suppressed_since_last)` when a line may be logged.
   - `Config` fields:
-    - `pub auth_fail_limit: u32` (5)
+    - `pub auth_fail_limit: u32` (10)
     - `pub auth_fail_window: Duration` (600 s)
-    - `pub auth_ban: Duration` (600 s)
+    - `pub auth_ban: Duration` (300 s)
     - `pub max_preauth_per_ip: usize` (8)
 
     These are not read from the environment. `AUTOBAN*` stays in `IGNORED`.
@@ -231,9 +231,9 @@ git commit -m "fix(rs-server): seed the UDP replay window so the first packet af
 - [ ] **Step 1: Write the failing tests**
 
 ```rust
-#[test] fn ban_starts_on_fifth_failure_within_window() {
+#[test] fn ban_starts_on_tenth_failure_within_window() {
     let (ip, t0) = ("192.0.2.1".parse().unwrap(), Instant::now());
-    let mut t = AuthThrottle::new(5, Duration::from_secs(600), Duration::from_secs(600), 4096);
+    let mut t = AuthThrottle::new(10, Duration::from_secs(600), Duration::from_secs(300), 4096);
     for i in 0..4 { assert!(!t.record_failure(ip, t0 + Duration::from_secs(i))); }
     assert!(!t.is_banned(ip, t0 + Duration::from_secs(5)));
     assert!(t.record_failure(ip, t0 + Duration::from_secs(5)));
@@ -320,15 +320,15 @@ git commit -m "feat(rs-server): failed-auth throttle, per-IP pre-auth limiter an
 - [ ] **Step 1: Write the failing tests** (tests/e2e.rs; servers use `test_config` plus the overrides shown)
 
 ```rust
-#[tokio::test] async fn five_wrong_passwords_ban_the_ip_even_for_the_right_one() {
-    // cfg.server_password = Some("pw"): five logins with "bad" → Reject WrongServerPw;
-    // sixth with "pw" → Reject type None, reason == BANNED_REASON text.
+#[tokio::test] async fn ten_wrong_passwords_ban_the_ip_even_for_the_right_one() {
+    // cfg.server_password = Some("pw"): ten logins with "bad" → Reject WrongServerPw;
+    // eleventh with "pw" → Reject type None, reason == BANNED_REASON text.
 }
 #[tokio::test] async fn wrong_superuser_passwords_count_toward_the_ban() {
-    // five SuperUser logins with "bad" → WrongUserPw; sixth with SU_PASSWORD → Reject None.
+    // ten SuperUser logins with "bad" → WrongUserPw; eleventh with SU_PASSWORD → Reject None.
 }
 #[tokio::test] async fn ban_expires_after_auth_ban() {
-    // cfg.auth_ban = 1 s: five failures, sleep 1200 ms, login with "pw" → Ok.
+    // cfg.auth_ban = 1 s: ten failures, sleep 1200 ms, login with "pw" → Ok.
 }
 #[tokio::test] async fn successful_logins_do_not_count_toward_the_ban() {
     // 10 successful logins, 4 failures, then a correct login → Ok.
@@ -350,7 +350,7 @@ git commit -m "feat(rs-server): failed-auth throttle, per-IP pre-auth limiter an
 
 Run: `rust/cargo-linux.sh rustptt-server test --locked --test e2e`
 Expected:
-- `five_wrong_passwords_ban_the_ip_even_for_the_right_one`, `wrong_superuser_passwords_count_toward_the_ban` and `ninth_pending_connection_from_one_ip_is_refused` fail (no ban, no pre-auth cap; `try_connect_tls` must be added first).
+- `ten_wrong_passwords_ban_the_ip_even_for_the_right_one`, `wrong_superuser_passwords_count_toward_the_ban` and `ninth_pending_connection_from_one_ip_is_refused` fail (no ban, no pre-auth cap; `try_connect_tls` must be added first).
 - The other new tests already pass; they guard against regressions.
 - Existing tests pass.
 
@@ -378,7 +378,7 @@ Accept loop:
 Run the four commands in Global Constraints.
 Expected: PASS, including the existing `server_password_is_required_except_for_superuser`, `probe_limit_per_ip` and `newer_login_with_same_name_kicks_the_older_one`, and clippy clean (`await_holding_lock`).
 
-- [ ] **Step 5: Update README.md.** Change the 〈與原版 Mumble Server 的差別〉 table and 〈設定〉. They should say that 5 failed logins per IP in 10 min block that IP for 10 min, that at most 8 unauthenticated connections are allowed per IP, and that SuperUser still needs no server password.
+- [ ] **Step 5: Update README.md.** Change the 〈與原版 Mumble Server 的差別〉 table and 〈設定〉. They should say that 10 failed logins per IP in 10 min block that IP for 5 min, that at most 8 unauthenticated connections are allowed per IP, and that SuperUser still needs no server password.
 
 - [ ] **Step 6: Commit**
 
