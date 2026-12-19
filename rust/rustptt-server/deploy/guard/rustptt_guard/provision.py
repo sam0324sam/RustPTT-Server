@@ -53,8 +53,14 @@ def ensure_base(cloud, cfg, st, sleep=time.sleep) -> None:
     st.vpc_id = vpc["VpcId"] if vpc else cloud.call("vpc", "CreateVpc", CidrBlock="172.16.0.0/16", VpcName=name, **t)["VpcId"]
     wait_for(lambda: _status(cloud, "vpc", "DescribeVpcs", "Vpcs", "Vpc", VpcId=st.vpc_id), "VPC available", sleep=sleep)
     vsw = _first(cloud, "vpc", "DescribeVSwitches", "VSwitches", "VSwitch", VpcId=st.vpc_id, ZoneId=cfg.zone)
-    st.vswitch_id = vsw["VSwitchId"] if vsw else cloud.call(
-        "vpc", "CreateVSwitch", VpcId=st.vpc_id, ZoneId=cfg.zone, CidrBlock="172.16.0.0/24", VSwitchName=name, **t)["VSwitchId"]
+    if vsw:
+        st.vswitch_id = vsw["VSwitchId"]
+    else:  # a site moved to another zone keeps its old vSwitch: the new one needs a range of its own
+        used = {v.get("CidrBlock") for v in _items(cloud.call("vpc", "DescribeVSwitches", VpcId=st.vpc_id, PageSize=50),
+                                                    "VSwitches", "VSwitch")}
+        cidr = next(c for c in (f"172.16.{n}.0/24" for n in range(256)) if c not in used)
+        st.vswitch_id = cloud.call("vpc", "CreateVSwitch", VpcId=st.vpc_id, ZoneId=cfg.zone, CidrBlock=cidr,
+                                   VSwitchName=name, **t)["VSwitchId"]
     wait_for(lambda: _status(cloud, "vpc", "DescribeVSwitches", "VSwitches", "VSwitch", VSwitchId=st.vswitch_id),
              "vSwitch available", sleep=sleep)
     sg = _first(cloud, "ecs", "DescribeSecurityGroups", "SecurityGroups", "SecurityGroup", **t)

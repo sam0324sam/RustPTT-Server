@@ -74,7 +74,8 @@ def describe(kind):
             want = [want]
         t = tags(p)
         items = [json.loads(json.dumps(r)) for r in st[kind].values()
-                 if (not want or r[idf] in want) and all(r["Tags"].get(k) == v for k, v in t.items())]
+                 if (not want or r[idf] in want) and all(r["Tags"].get(k) == v for k, v in t.items())
+                 and all(r[k] == p[k] for k in ("VpcId", "ZoneId") if k in p and k in r)]
         return {outer: {inner: items}}
     return h
 
@@ -160,6 +161,13 @@ def simple_create(kind, key, **fixed):
     return h
 
 
+def create_vswitch(st, p):
+    if any(v["VpcId"] == p["VpcId"] and v["CidrBlock"] == p.get("CidrBlock") for v in st["vswitch"].values()):
+        raise Fail("InvalidCidrBlock.Overlapped")
+    return simple_create("vswitch", "VSwitchId", Status="Pending", VpcId=p["VpcId"], ZoneId=p.get("ZoneId"),
+                         CidrBlock=p.get("CidrBlock"))(st, p)
+
+
 def import_key_pair(st, p):
     if not p.get("PublicKeyBody", "").startswith(("ssh-rsa", "ecdsa-")):  # the real service has no ed25519
         raise Fail("InvalidPublicKeyBody.Malformed")
@@ -189,7 +197,7 @@ ACTIONS = {
     "AllocateEipAddress": allocate_eip, "DescribeEipAddresses": describe("eip"),
     "AssociateEipAddress": associate_eip, "UnassociateEipAddress": unassociate_eip,
     "CreateVpc": simple_create("vpc", "VpcId", Status="Pending"), "DescribeVpcs": describe("vpc"),
-    "CreateVSwitch": lambda st, p: needs_vpc(st, p) or simple_create("vswitch", "VSwitchId", Status="Pending")(st, p),
+    "CreateVSwitch": lambda st, p: needs_vpc(st, p) or create_vswitch(st, p),
     "DescribeVSwitches": describe("vswitch"),
     "CreateSecurityGroup": lambda st, p: needs_vpc(st, p) or simple_create("sg", "SecurityGroupId")(st, p),
     "DescribeSecurityGroups": describe("sg"),

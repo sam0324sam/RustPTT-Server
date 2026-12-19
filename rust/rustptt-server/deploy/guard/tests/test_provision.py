@@ -1,3 +1,4 @@
+import dataclasses
 import base64
 import json
 import os
@@ -52,6 +53,19 @@ class ProvisionTest(unittest.TestCase):
         self.assertTrue(all(r["SourceCidrIp"] == "0.0.0.0/0" for r in rules))
         self.assertEqual((self.st.vpc_id, self.st.eip_id), (list(s["vpc"])[0], list(s["eip"])[0]))
         self.assertEqual(self.st.eip_ip, list(s["eip"].values())[0]["IpAddress"])
+
+    def test_zone_change_gets_its_own_vswitch_range(self):
+        api = self.api()
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        first = self.st.vswitch_id
+        self.cfg = dataclasses.replace(self.cfg, zone="cn-x-c")  # the old zone sells nothing: the user moves the site
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        vs = api.state()["vswitch"]
+        self.assertEqual(len(vs), 2)
+        self.assertNotEqual(self.st.vswitch_id, first)
+        self.assertEqual(vs[self.st.vswitch_id]["ZoneId"], "cn-x-c")
+        self.assertEqual(len({v["CidrBlock"] for v in vs.values()}), 2)
 
     def test_build_twice_creates_one_of_everything(self):
         api = self.api()
