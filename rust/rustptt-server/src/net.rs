@@ -29,8 +29,7 @@ pub const UDP_BEAT_EVERY: Duration = Duration::from_secs(5);
 /// How long shutdown waits for latest.json to be written.
 pub const LOC_FLUSH_WAIT: Duration = Duration::from_secs(3);
 /// How long `main` waits for the server task after cancelling it: the location flush, then the
-/// state flush, plus slack. Well inside systemd's default `TimeoutStopSec` (90 s; the unit does
-/// not set it).
+/// state flush, plus slack. Kept well inside the unit's `TimeoutStopSec` (20 s; a test checks it).
 pub const SHUTDOWN_WAIT: Duration =
     LOC_FLUSH_WAIT.saturating_add(STATE_FLUSH_WAIT).saturating_add(Duration::from_secs(2));
 
@@ -339,12 +338,30 @@ mod tests {
     use crate::server::Client;
     use bytes::Bytes;
 
+    /// A `Key=<seconds>` setting of the shipped systemd unit.
+    fn unit_secs(key: &str) -> Duration {
+        let unit = include_str!("../deploy/vps/rustptt-server.service");
+        let value = unit
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("{key}= missing from rustptt-server.service"));
+        Duration::from_secs(value.trim().parse().unwrap_or_else(|_| panic!("{key}={value} is not whole seconds")))
+    }
+
     #[test]
     fn shutdown_wait_covers_both_flushes_and_fits_the_stop_timeout() {
         // main waits this long for the server task, which flushes locations, then state.
         assert!(SHUTDOWN_WAIT >= LOC_FLUSH_WAIT + STATE_FLUSH_WAIT + Duration::from_secs(1));
-        // The unit leaves TimeoutStopSec at systemd's default of 90 s.
-        assert!(SHUTDOWN_WAIT < Duration::from_secs(90));
+        // Then the runtime drops and the process exits: leave systemd's stop timeout some room.
+        assert!(SHUTDOWN_WAIT + Duration::from_secs(5) <= unit_secs("TimeoutStopSec"));
+    }
+
+    #[test]
+    fn unit_watchdog_leaves_room_for_two_udp_beats() {
+        // Each check needs a new UDP beat; two beats per ping period keep a healthy server passing.
+        let usec = unit_secs("WatchdogSec").as_micros().to_string();
+        let every = crate::sdnotify::interval_from(Some(&usec), None, 1).unwrap();
+        assert!(every >= 2 * UDP_BEAT_EVERY, "ping every {every:?}, UDP beat every {UDP_BEAT_EVERY:?}");
     }
 
     #[test]

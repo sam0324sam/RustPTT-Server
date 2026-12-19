@@ -233,6 +233,10 @@ Windows 10／11 與 Windows Server（x64）。執行檔已靜態連結 C 執行�
    `start.bat /log`（輸出寫到 `data\server.log`，不開視窗）。完整指令見 zip 裡的 `README-windows.txt`。
 5. 升級：停止伺服器，換掉 `rustptt-server.exe`，再啟動；`data` 資料夾與 `start.bat` 的設定都保留。
 
+發行版遇到 panic 會直接結束整個行程（與 Linux 相同），Windows 沒有 systemd 幫忙重啟，所以由 `start.bat` 負責：
+伺服器以錯誤碼結束時，它會記一行 `rustptt-server exited with code N ... restarting in 5 s`（視窗或 `data\server.log`），
+5 秒後重新啟動，對講機約斷音數秒後自動重連。按 Ctrl+C 正常停止時不會重啟。
+
 Windows 版沒有 CI 推送 APK 的 SSH 接收程式，APK 要自己放進 OTA 目錄（見〈更新 APK〉）。
 
 ### Docker

@@ -112,7 +112,7 @@ echo "### checks"
 run_checks pw_warn="$pw_warn" <<'EOF'
 check "service active"              "systemctl is-active --quiet rustptt-server"
 check "service enabled at boot"     "systemctl is-enabled --quiet rustptt-server"
-check "unit is Type=notify with 30 s watchdog" "[ \$(systemctl show -p Type --value rustptt-server) = notify ] && [ \$(systemctl show -p WatchdogUSec --value rustptt-server) = 30s ]"
+check "unit is Type=notify, 30 s watchdog, 20 s stop" "[ \$(systemctl show -p Type --value rustptt-server) = notify ] && [ \$(systemctl show -p WatchdogUSec --value rustptt-server) = 30s ] && [ \$(systemctl show -p TimeoutStopUSec --value rustptt-server) = 20s ]"
 check "release binary aborts on panic" "journalctl -u rustptt-server -o cat | grep listening | tail -n1 | grep -q 'panic=abort'"
 check "firewall table loaded"       "nft list table inet rustptt"
 check "runs as rustptt, not root"   "[ \$(ps -o user= -C rustptt-server) = rustptt ]"
@@ -190,7 +190,8 @@ restarted() {
   return 1
 }
 check "hung server is restarted by the watchdog" "restarted && udp_ping"
-check "watchdog timeout in the journal" "journalctl -u rustptt-server --after-cursor \"\$c\" | grep -qi watchdog"
+# systemd's own line (PID 1), not the server's "systemd watchdog on" after the restart.
+check "systemd logged the watchdog timeout" "journalctl -u rustptt-server -o cat --after-cursor \"\$c\" | grep -qF 'rustptt-server.service: Watchdog timeout (limit 30s)'"
 EOF
 
 echo "### data disk: format a new disk"

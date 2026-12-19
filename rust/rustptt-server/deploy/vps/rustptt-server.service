@@ -15,7 +15,9 @@ NotifyAccess=main
 WatchdogSec=30
 TimeoutStartSec=30
 TimeoutAbortSec=10
-# TimeoutStopSec stays at systemd's default (90 s); a clean stop takes at most ~10 s.
+# A clean stop takes at most ~10 s (net::SHUTDOWN_WAIT, checked against this value by a unit
+# test); a stop stuck on a hung disk is killed after 20 s instead of the default 90 s.
+TimeoutStopSec=20
 User=rustptt
 Group=rustptt
 EnvironmentFile=/etc/rustptt-server/rustptt-server.env

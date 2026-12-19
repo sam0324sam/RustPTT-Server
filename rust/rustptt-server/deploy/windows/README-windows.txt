@@ -23,6 +23,12 @@ Everything the server stores goes to the "data" folder next to start.bat.
 Double-click start.bat. The window shows the server log; "listening" means it is ready.
 Press Ctrl+C (or close the window) to stop it.
 
+If the server ends with an error (a panic ends the whole process), start.bat logs a line
+"rustptt-server exited with code N ... restarting in 5 s" and starts it again: in the window,
+or in data\server.log with /log. Voice drops for a few seconds and the radios reconnect by
+themselves. A clean stop (Ctrl+C) does not restart it. A server that fails at every start (for
+example a wrong setting) is retried every 5 s, so read the log and fix the setting.
+
 
 3. Firewall
 -----------

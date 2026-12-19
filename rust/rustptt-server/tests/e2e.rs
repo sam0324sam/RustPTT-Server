@@ -659,15 +659,24 @@ async fn watchdog_pings_only_when_healthy_and_keeps_pinging_through_shutdown() {
             move |state: &str| pings.lock().unwrap().push(state.to_owned())
         },
     ));
-    // First check (after one interval) sees the UDP loop's first beat; the next ones see no new
-    // beat (it comes every 5 s), so they withhold the ping.
-    tokio::time::sleep(Duration::from_millis(550)).await;
-    assert_eq!(count(&pings), 1, "one healthy check, then no new UDP beat: {:?}", pings.lock().unwrap());
+    // The first check (after one interval) sees the UDP loop's first beat and pings.
+    let t0 = std::time::Instant::now();
+    while count(&pings) == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(4), "no ping from a healthy server");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The next checks see no new beat (it comes every 5 s), so they withhold the ping. A range,
+    // not an exact count: on a slow runner the 5 s beat may already have produced a second ping.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let before = count(&pings);
+    assert!((1..=2).contains(&before), "pings withheld without a new UDP beat: {:?}", pings.lock().unwrap());
     // Shutting down: the UDP loop stops beating, but the stop is clean and bounded, so keep pinging.
     srv.shutdown.cancel();
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    let n = count(&pings);
-    assert!(n >= 4, "pings continue during shutdown: {n}");
+    let t0 = std::time::Instant::now();
+    while count(&pings) < before + 3 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "pings continue during shutdown: {}", count(&pings));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(pings.lock().unwrap().iter().all(|s| s == "WATCHDOG=1"));
     task.abort();
 }

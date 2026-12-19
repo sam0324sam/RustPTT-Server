@@ -12,7 +12,7 @@ under systemd.
 | Settings: port, server password, denoise options | `/etc/rustptt-server/rustptt-server.env` (0600 root) |
 | State: TLS certificate, SuperUser hash, channels | `/var/lib/rustptt-server/rustptt-server.json` (0600 rustptt) |
 | Service: user `rustptt`, hardened, restarts on failure (`Restart=always`, `RestartSec=2`) | `rustptt-server.service` |
-| Crash and hang recovery: `Type=notify`, `NotifyAccess=main`, `WatchdogSec=30`, `TimeoutStartSec=30`, `TimeoutAbortSec=10`; the binary aborts on panic (`panic=abort` in the `listening` line) | `rustptt-server.service` |
+| Crash and hang recovery: `Type=notify`, `NotifyAccess=main`, `WatchdogSec=30`, `TimeoutStartSec=30`, `TimeoutAbortSec=10`, `TimeoutStopSec=20`; the binary aborts on panic (`panic=abort` in the `listening` line) | `rustptt-server.service` |
 | Firewall: own nftables table `inet rustptt`, drops inbound except ssh and the server port; outbound untouched | `rustptt-firewall.service` |
 | Swap file, only if the machine has none; `vm.swappiness=10` | 1 GB by default |
 | journald limit | 200 MB |

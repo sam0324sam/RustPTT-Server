@@ -68,8 +68,9 @@ try {
     if (Test-Path (Join-Path $dir 'data\rustptt-server.json')) { Write-Output "ok   state file data\rustptt-server.json" }
     else { $failed += 'no data\rustptt-server.json' }
 } finally {
-    Get-Process rustptt-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+    # start.bat first: it would restart a server that ends with a non-zero code.
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+    Get-Process rustptt-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
     Start-Sleep -Milliseconds 500
     Write-Output '--- data\server.log'
     if (Test-Path $log) { Get-Content $log | Select-Object -Last 30 }
