@@ -116,10 +116,33 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
+        {
+            use std::io::Write;
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            let mut f = o.open(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(state)?)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.path)?;
+        #[cfg(unix)]
+        if let Some(dir) = self.path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     }
+}
+
+/// Sets the SuperUser password. Returns false, changing nothing, when the stored hash already
+/// verifies `password` (so a restart does not rewrite the state file with a new salt).
+pub fn set_superuser_password(state: &mut State, password: &str) -> bool {
+    if state.superuser.as_ref().is_some_and(|h| h.verify(password)) {
+        return false;
+    }
+    state.superuser = Some(PasswordHash::new(password));
+    true
 }
 
 #[cfg(test)]
@@ -144,6 +167,29 @@ mod tests {
         };
         assert_eq!(h.hash_hex.len(), 96);
         assert!(h.verify("test"));
+    }
+
+    #[test]
+    fn unchanged_superuser_password_is_not_rehashed() {
+        let mut s = State::new_default().unwrap();
+        assert!(set_superuser_password(&mut s, "a"));
+        let before = s.superuser.clone();
+        assert!(!set_superuser_password(&mut s, "a"));
+        assert_eq!(s.superuser, before);
+        assert!(set_superuser_password(&mut s, "b"));
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut s = store.load_or_create().unwrap();
+        store.save(&s).unwrap();
+        s.channels.push(ChannelRecord { id: 1, parent: Some(0), name: "x".into(), position: 0 });
+        store.save(&s).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(names.iter().all(|n| !n.to_string_lossy().ends_with(".json.tmp")), "{names:?}");
+        assert_eq!(store.load_or_create().unwrap().channels.len(), 2);
     }
 
     #[test]

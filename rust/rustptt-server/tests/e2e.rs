@@ -201,6 +201,20 @@ async fn superuser_manages_channels_and_users_and_state_persists() {
 }
 
 #[tokio::test]
+async fn restart_with_same_superuser_password_keeps_state_file_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(rustptt_server::state::STATE_FILE);
+    let srv = start(test_config(dir.path())).await;
+    srv.shutdown.cancel();
+    let _ = srv.join.await;
+    let first = std::fs::read(&file).unwrap();
+    let srv2 = start(test_config(dir.path())).await;
+    srv2.shutdown.cancel();
+    let _ = srv2.join.await;
+    assert!(first == std::fs::read(&file).unwrap(), "state file was rewritten on an unchanged restart");
+}
+
+#[tokio::test]
 async fn keepalive_probe_is_answered_and_exempt_from_handshake_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());

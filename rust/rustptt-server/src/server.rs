@@ -539,9 +539,12 @@ pub struct Server {
 impl Server {
     pub fn new(cfg: Config, mut state: State, store: Store, udp: Arc<UdpSocket>, loc_dir: LocDir) -> anyhow::Result<Self> {
         if let Some(pw) = &cfg.superuser_password {
-            state.superuser = Some(PasswordHash::new(pw));
-            store.save(&state)?;
-            info!("SuperUser password set from MUMBLE_SUPERUSER_PASSWORD");
+            if crate::state::set_superuser_password(&mut state, pw) {
+                store.save(&state)?;
+                info!("SuperUser password set from MUMBLE_SUPERUSER_PASSWORD");
+            } else {
+                info!("SuperUser password unchanged");
+            }
         }
         let channels = state
             .channels
