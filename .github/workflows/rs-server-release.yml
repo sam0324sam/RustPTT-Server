@@ -7,6 +7,7 @@ name: Release pure-Rust RustPTT-Server
 on:
   push:
     tags: ['server-v*']
+    branches: [feat/server-release] # TEMP dry run until this file is on master; remove before merge
   workflow_dispatch:
 
 permissions:
