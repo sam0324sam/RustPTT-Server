@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod crypt;
+pub mod guard;
 pub mod loc_io;
 pub mod location;
 pub mod logs;

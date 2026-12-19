@@ -40,6 +40,13 @@ pub struct Config {
     pub ota_dir: PathBuf,
     /// Cap on the total size of stored logs (not an env setting; tests lower it).
     pub log_max_total: u64,
+    /// Failed authentications per IP key within `auth_fail_window` that start a ban. Fixed.
+    pub auth_fail_limit: u32,
+    pub auth_fail_window: Duration,
+    /// How long an IP key stays banned after reaching the limit.
+    pub auth_ban: Duration,
+    /// Concurrent pre-auth connections (handshake or probe) per IP key. Fixed.
+    pub max_preauth_per_ip: usize,
 }
 
 impl Default for Config {
@@ -63,6 +70,10 @@ impl Default for Config {
             location_dir: None,
             ota_dir: PathBuf::from("/data/ota"),
             log_max_total: crate::logs::MAX_TOTAL,
+            auth_fail_limit: 10,
+            auth_fail_window: Duration::from_secs(600),
+            auth_ban: Duration::from_secs(300),
+            max_preauth_per_ip: 8,
         }
     }
 }
