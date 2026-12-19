@@ -36,23 +36,21 @@ class ProvisionTest(unittest.TestCase):
         provision.ensure_keypair(api, self.cfg, self.keys())
         if not provision.adopt_instance(api, self.cfg, self.st):
             provision.create_instance(api, self.cfg, self.st, provision.user_data(self.keys(), self.cfg))
-        provision.attach_and_start(api, self.st, sleep=noop_sleep)
+        provision.bind_and_start(api, self.st, sleep=noop_sleep)
 
     def test_ensure_base_creates_each_resource_once(self):
         api = self.api()
-        self.assertTrue(provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep))
-        self.assertFalse(provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep))
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
         s = api.state()
-        for kind in ("vpc", "vswitch", "sg", "disk", "eip"):
+        for kind in ("vpc", "vswitch", "sg", "eip"):
             self.assertEqual(len(s[kind]), 1, kind)
             self.assertEqual(list(s[kind].values())[0]["Tags"], {"rustptt-site": "s1"}, kind)
         rules = list(s["sg"].values())[0]["Rules"]
         self.assertEqual(sorted((r["IpProtocol"], r["PortRange"]) for r in rules),
                          [("tcp", "22/22"), ("tcp", "64738/64738"), ("udp", "64738/64738")])
         self.assertTrue(all(r["SourceCidrIp"] == "0.0.0.0/0" for r in rules))
-        self.assertEqual(list(s["disk"].values())[0]["Size"], "20")
-        self.assertEqual((self.st.vpc_id, self.st.disk_id, self.st.eip_id),
-                         (list(s["vpc"])[0], list(s["disk"])[0], list(s["eip"])[0]))
+        self.assertEqual((self.st.vpc_id, self.st.eip_id), (list(s["vpc"])[0], list(s["eip"])[0]))
         self.assertEqual(self.st.eip_ip, list(s["eip"].values())[0]["IpAddress"])
 
     def test_build_twice_creates_one_of_everything(self):
@@ -64,9 +62,7 @@ class ProvisionTest(unittest.TestCase):
         s = api.state()
         for kind in ("vpc", "vswitch", "sg", "eip", "instance", "keypair"):
             self.assertEqual(len(s[kind]), 1, kind)
-        self.assertEqual([d["DiskId"] for d in s["disk"].values() if d["Type"] == "data"], [self.st.disk_id])
         self.assertEqual(self.st.instance_id, iid)
-        self.assertEqual(s["disk"][self.st.disk_id]["Type"], "data")  # not the tagged system disk
         self.assertEqual(s["instance"][iid]["Status"], "Running")
         self.assertEqual(s["instance"][iid]["KeyPairName"], "rustptt-guard-s1")
 
@@ -96,26 +92,17 @@ class ProvisionTest(unittest.TestCase):
             provision.create_instance(api, self.cfg, self.st, provision.user_data(self.keys(), self.cfg))
         self.assertEqual(self.st.instance_id, "")
 
-    def test_disk_not_deleted_with_instance(self):
-        api = self.api()
-        self.build(api)
-        d = api.state()["disk"][self.st.disk_id]
-        self.assertEqual((d["InstanceId"], d["DeleteWithInstance"]), (self.st.instance_id, False))
-        api.call("ecs", "DeleteInstance", InstanceId=self.st.instance_id)
-        self.assertIn(self.st.disk_id, api.state()["disk"])
-
     def test_stale_bindings_released(self):
         api = self.api()
         self.build(api)
         old = self.st.instance_id
-        # a second instance appears while the old one (spot reclaim in flight) still holds disk and EIP
+        # a second instance appears while the old one (spot reclaim in flight) still holds the EIP
         self.st.instance_id = ""
         provision.create_instance(api, self.cfg, self.st, provision.user_data(self.keys(), self.cfg))
         new = self.st.instance_id
         self.assertNotEqual(old, new)
-        provision.attach_and_start(api, self.st, sleep=noop_sleep)
+        provision.bind_and_start(api, self.st, sleep=noop_sleep)
         s = api.state()
-        self.assertEqual(s["disk"][self.st.disk_id]["InstanceId"], new)
         self.assertEqual(s["eip"][self.st.eip_id]["InstanceId"], new)
         self.assertEqual(s["instance"][new]["Status"], "Running")
 
@@ -130,12 +117,13 @@ class ProvisionTest(unittest.TestCase):
         with self.assertRaises(cloud.CloudError):  # the fake (like the service) refuses ed25519
             api.call("ecs", "ImportKeyPair", KeyPairName="x", PublicKeyBody=k.host_pub)
 
-    def test_disk_category_applies_to_data_and_system_disk(self):
+    def test_system_disk_category_and_size(self):
         self.assertEqual(SiteConfig("a", "r", "z", "1").disk_category, "cloud_efficiency")
         api = self.api()
         self.build(api)
         s = api.state()
-        self.assertEqual(s["disk"][self.st.disk_id]["DiskCategory"], "cloud_efficiency")
+        self.assertEqual(s["instance"][self.st.instance_id]["SystemDisk.Size"], "20")
+        self.assertNotIn("disk", s)
         self.assertEqual(s["instance"][self.st.instance_id]["SystemDisk.Category"], "cloud_efficiency")
 
     def test_waits_for_vpc_and_vswitch(self):
@@ -143,14 +131,6 @@ class ProvisionTest(unittest.TestCase):
         sleeps = []
         provision.ensure_base(api, self.cfg, self.st, sleep=sleeps.append)  # fake refuses dependents while Pending
         self.assertGreaterEqual(len(sleeps), 2)
-
-    def test_disk_needs_format_set_on_create_only(self):
-        api = self.api()
-        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
-        self.assertTrue(self.st.disk_needs_format)
-        self.st.disk_needs_format = False
-        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
-        self.assertFalse(self.st.disk_needs_format)
 
     def test_image_lookup_pages_and_matches_in_code(self):
         self.assertEqual(provision.find_image(self.api(), self.cfg), "deb13-new")  # page 2, not debian_12, newest

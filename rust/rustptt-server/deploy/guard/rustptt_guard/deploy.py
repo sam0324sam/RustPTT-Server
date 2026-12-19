@@ -56,7 +56,7 @@ def fetch_bundle(version, arch, cache_dir, http_get=http_get) -> Path:
     return path
 
 
-def install(cfg, st, data_dir, bundle, password, *, format_new_disk, import_seed, run=subprocess.run, sleep=time.sleep):
+def install(cfg, st, data_dir, bundle, password, *, import_seed, run=subprocess.run, sleep=time.sleep):
     site = Path(data_dir) / cfg.name
     opts = ["-i", str(site / "deploy_ed25519_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={site / 'known_hosts'}",
@@ -94,9 +94,7 @@ def install(cfg, st, data_dir, bundle, password, *, format_new_disk, import_seed
         files = [str(p) for p in uploads] + ([ota.name] if ota else [])
         r = run(["scp", *opts, *files, f"{target}:{UPLOAD}/"], capture_output=True, text=True, timeout=900)
         must(r, "upload")
-        args = ["--data-disk", st.disk_id]
-        if format_new_disk:
-            args.append("--format-new-disk")
+        args = []
         if import_seed:
             args += ["--state", f"../{seed.name}"]
         if ota:

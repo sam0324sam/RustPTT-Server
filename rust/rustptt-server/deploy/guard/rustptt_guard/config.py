@@ -18,7 +18,7 @@ class SiteConfig:
     payg_types: list = field(default_factory=lambda: "ecs.t5-lc2m1.nano ecs.t5-lc1m1.small".split())
     image_id: str | None = None
     image_name_pattern: str = "debian_13_*x64*"
-    disk_size_gb: int = 20
+    system_disk_gb: int = 20
     disk_category: str = "cloud_efficiency"
     eip_bandwidth_mbps: int = 5
     port: int = 64738
@@ -29,7 +29,7 @@ class SiteConfig:
 
 
 _LISTS = ("spot_types", "payg_types")
-_INTS = ("disk_size_gb", "eip_bandwidth_mbps", "port")
+_INTS = ("system_disk_gb", "eip_bandwidth_mbps", "port")
 _STRS = ("image_id", "image_name_pattern", "disk_category", "ssh_user", "arch")
 
 

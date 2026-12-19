@@ -19,7 +19,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(c.payg_types, ["ecs.t5-lc2m1.nano", "ecs.t5-lc1m1.small"])
         self.assertIsNone(c.image_id)
         self.assertEqual(c.image_name_pattern, "debian_13_*x64*")
-        self.assertEqual((c.disk_size_gb, c.disk_category, c.eip_bandwidth_mbps), (20, "cloud_efficiency", 5))
+        self.assertEqual((c.system_disk_gb, c.disk_category, c.eip_bandwidth_mbps), (20, "cloud_efficiency", 5))
         self.assertEqual((c.port, c.ssh_user, c.arch), (64738, "root", "x86_64"))
         self.assertEqual(len(c.authorized_keys), 2)
         self.assertEqual(c.ota_keys, [])

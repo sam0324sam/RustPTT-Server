@@ -31,12 +31,9 @@ def up(cfg, secrets, data_dir, cloud, notifier, *, run=subprocess.run, http_get=
     if not provision.adopt_instance(cloud, cfg, st):
         provision.create_instance(cloud, cfg, st, provision.user_data(keys, cfg))
         store.save(data_dir, cfg.name, st)
-    provision.attach_and_start(cloud, st, sleep=sleep)
+    provision.bind_and_start(cloud, st, sleep=sleep)
     bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
-    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, format_new_disk=st.disk_needs_format,
-                   import_seed=True, run=run, sleep=sleep)
-    st.disk_needs_format = False  # only after a good install: a crash before this must still format on the rerun
-    store.save(data_dir, cfg.name, st)
+    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep)
     if not wait_ping(ping, st.eip_ip, cfg.port, sleep):
         raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
     st.deployed_instance_id = st.instance_id

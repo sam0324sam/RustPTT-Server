@@ -42,10 +42,6 @@ class FakeTest(unittest.TestCase):
         got = a.call("ecs", "DescribeInstances", **{"Tag.1.Key": "k", "Tag.1.Value": "v"})["Instances"]["Instance"]
         self.assertEqual([(i["InstanceId"], i["Status"]) for i in got], [(iid, "Running")])
         self.assertEqual(a.call("ecs", "DescribeInstances", **{"Tag.1.Key": "k", "Tag.1.Value": "x"})["Instances"]["Instance"], [])
-        did = a.call("ecs", "CreateDisk", Size=20)["DiskId"]
-        a.call("ecs", "AttachDisk", DiskId=did, InstanceId=iid)
-        d = a.call("ecs", "DescribeDisks", DiskIds=json.dumps([did]))["Disks"]["Disk"][0]
-        self.assertEqual((d["Status"], d["InstanceId"]), ("In_use", iid))
         a.call("ecs", "DeleteInstance", InstanceId=iid)
         with self.assertRaises(cloud.NotFound):
             a.call("ecs", "StartInstance", InstanceId=iid)

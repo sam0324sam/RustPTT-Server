@@ -10,7 +10,6 @@ class SiteState:
     vpc_id: str = ""
     vswitch_id: str = ""
     sg_id: str = ""
-    disk_id: str = ""
     eip_id: str = ""
     eip_ip: str = ""
     instance_id: str = ""
@@ -18,7 +17,6 @@ class SiteState:
     billing: str = ""
     deployed_instance_id: str = ""
     missing_streak: int = 0
-    disk_needs_format: bool = False  # set when the disk is created, cleared after the first good install
 
 
 def load(data_dir, name) -> SiteState:

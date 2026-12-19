@@ -41,8 +41,8 @@ def _status(cloud, product, action, outer, inner, want="Available", **params):
     return bool(item) and item.get("Status") == want
 
 
-def ensure_base(cloud, cfg, st, sleep=time.sleep) -> bool:
-    """VPC, vSwitch, security group + rules, data disk, EIP. Returns True if the disk is new."""
+def ensure_base(cloud, cfg, st, sleep=time.sleep) -> None:
+    """VPC, vSwitch, security group + rules, EIP."""
     t = tag(cfg)
     name = f"rustptt-{cfg.name}"
     vpc = _first(cloud, "vpc", "DescribeVpcs", "Vpcs", "Vpc", **t)
@@ -61,14 +61,6 @@ def ensure_base(cloud, cfg, st, sleep=time.sleep) -> bool:
         rules.update({f"Permissions.{n}.Policy": "accept", f"Permissions.{n}.IpProtocol": proto,
                       f"Permissions.{n}.PortRange": f"{port}/{port}", f"Permissions.{n}.SourceCidrIp": "0.0.0.0/0"})
     cloud.call("ecs", "AuthorizeSecurityGroup", SecurityGroupId=st.sg_id, **rules)
-    # DiskType=data: the instance's system disk carries the same tag
-    disk = _first(cloud, "ecs", "DescribeDisks", "Disks", "Disk", DiskType="data", **t)
-    new_disk = disk is None
-    st.disk_id = disk["DiskId"] if disk else cloud.call(
-        "ecs", "CreateDisk", ZoneId=cfg.zone, Size=cfg.disk_size_gb, DiskCategory=cfg.disk_category,
-        DiskName=name, **t)["DiskId"]
-    if new_disk:
-        st.disk_needs_format = True
     eip = _first(cloud, "vpc", "DescribeEipAddresses", "EipAddresses", "EipAddress", **t)
     if eip:
         st.eip_id, st.eip_ip = eip["AllocationId"], eip["IpAddress"]
@@ -76,7 +68,6 @@ def ensure_base(cloud, cfg, st, sleep=time.sleep) -> bool:
         r = cloud.call("vpc", "AllocateEipAddress", Bandwidth=cfg.eip_bandwidth_mbps,
                        InternetChargeType="PayByTraffic", Name=name, **t)
         st.eip_id, st.eip_ip = r["AllocationId"], r["EipAddress"]
-    return new_disk
 
 
 @dataclass
@@ -162,7 +153,8 @@ def find_image(cloud, cfg) -> str:
 def create_instance(cloud, cfg, st, user_data) -> None:
     image = cfg.image_id or find_image(cloud, cfg)
     common = dict(ImageId=image, SecurityGroupId=st.sg_id, VSwitchId=st.vswitch_id, KeyPairName=keypair_name(cfg),
-                  InstanceName=f"rustptt-{cfg.name}", InternetMaxBandwidthOut=0, **{"SystemDisk.Category": cfg.disk_category},
+                  InstanceName=f"rustptt-{cfg.name}", InternetMaxBandwidthOut=0,
+                  **{"SystemDisk.Category": cfg.disk_category, "SystemDisk.Size": cfg.system_disk_gb},
                   UserData=base64.b64encode(user_data.encode()).decode(), **tag(cfg))
     spot = dict(SpotStrategy="SpotAsPriceGo", SpotInterruptionBehavior="Terminate")
     plans = [(t, "spot", spot) for t in cfg.spot_types] + [(t, "payg", dict(SpotStrategy="NoSpot")) for t in cfg.payg_types]
@@ -183,15 +175,8 @@ def _instance(cloud, st):
     return _first(cloud, "ecs", "DescribeInstances", "Instances", "Instance", InstanceIds=json.dumps([st.instance_id]))
 
 
-def attach_and_start(cloud, st, sleep=time.sleep) -> None:
+def bind_and_start(cloud, st, sleep=time.sleep) -> None:
     wait_for(lambda: (_instance(cloud, st) or {}).get("Status") in ("Stopped", "Running"), "instance ready", sleep=sleep)
-    disk = _first(cloud, "ecs", "DescribeDisks", "Disks", "Disk", DiskIds=json.dumps([st.disk_id]))
-    if disk.get("InstanceId") != st.instance_id:
-        if disk.get("InstanceId"):
-            cloud.call("ecs", "DetachDisk", DiskId=st.disk_id, InstanceId=disk["InstanceId"])
-        wait_for(lambda: _status(cloud, "ecs", "DescribeDisks", "Disks", "Disk", DiskIds=json.dumps([st.disk_id])),
-                 "disk available", sleep=sleep)
-        cloud.call("ecs", "AttachDisk", DiskId=st.disk_id, InstanceId=st.instance_id, DeleteWithInstance=False)
     eip = _first(cloud, "vpc", "DescribeEipAddresses", "EipAddresses", "EipAddress", AllocationId=st.eip_id)
     if eip.get("InstanceId") != st.instance_id:
         if eip.get("InstanceId"):

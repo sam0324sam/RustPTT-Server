@@ -6,7 +6,6 @@ Faults: $FAKE_ALIYUN_FAULTS = {"errors": {"<Action>": "<ErrorCode>"}, "no_stock"
 
 Actions (extend here; add a handler to ACTIONS):
   ECS : DescribeInstances CreateInstance StartInstance DeleteInstance
-        CreateDisk DescribeDisks AttachDisk DetachDisk ModifyDiskAttribute
         DescribeImages ImportKeyPair DescribeKeyPairs
         CreateSecurityGroup DescribeSecurityGroups AuthorizeSecurityGroup TagResources
   VPC : CreateVpc DescribeVpcs CreateVSwitch DescribeVSwitches
@@ -20,7 +19,6 @@ import sys
 # kind -> (id prefix, id field, describe outer key, inner key, id filter param)
 KINDS = {
     "instance": ("i", "InstanceId", "Instances", "Instance", "InstanceIds"),
-    "disk": ("d", "DiskId", "Disks", "Disk", "DiskIds"),
     "eip": ("eip", "AllocationId", "EipAddresses", "EipAddress", "AllocationId"),
     "vpc": ("vpc", "VpcId", "Vpcs", "Vpc", "VpcId"),
     "vswitch": ("vsw", "VSwitchId", "VSwitches", "VSwitch", "VSwitchId"),
@@ -70,10 +68,8 @@ def describe(kind):
         elif want:
             want = [want]
         t = tags(p)
-        dt = p.get("DiskType", "all")
         items = [json.loads(json.dumps(r)) for r in st[kind].values()
-                 if (not want or r[idf] in want) and all(r["Tags"].get(k) == v for k, v in t.items())
-                 and dt in ("all", r.get("Type", dt))]
+                 if (not want or r[idf] in want) and all(r["Tags"].get(k) == v for k, v in t.items())]
         return {outer: {inner: items}}
     return h
 
@@ -84,11 +80,9 @@ def create_instance(st, p):
     if "VSwitchId" in p and get(st, "vswitch", p["VSwitchId"])["Status"] != "Available":
         raise Fail("IncorrectVSwitchStatus")
     extra = {k: p.get(k) for k in ("UserData", "KeyPairName", "ImageId", "SecurityGroupId", "VSwitchId",
-                                   "SpotInterruptionBehavior", "SystemDisk.Category")}
+                                   "SpotInterruptionBehavior", "SystemDisk.Category", "SystemDisk.Size")}
     r = create(st, "instance", p, Status="Stopped", InstanceType=p.get("InstanceType"),
                SpotStrategy=p.get("SpotStrategy", "NoSpot"), **extra)
-    # like the real service: the system disk carries the instance's tags
-    create(st, "disk", p, Type="system", Status="In_use", InstanceId=r["InstanceId"], DeleteWithInstance=True)
     return {"InstanceId": r["InstanceId"]}
 
 
@@ -100,32 +94,9 @@ def start_instance(st, p):
 def delete_instance(st, p):
     get(st, "instance", p["InstanceId"])
     del st["instance"][p["InstanceId"]]
-    for did, d in list(st["disk"].items()):
-        if d.get("InstanceId") == p["InstanceId"]:
-            if d.get("DeleteWithInstance", True):  # the real service deletes such a disk with the instance
-                del st["disk"][did]
-            else:
-                d.update(Status="Available", InstanceId="")
     for e in st["eip"].values():
         if e.get("InstanceId") == p["InstanceId"]:
             e.update(Status="Available", InstanceId="")
-    return {}
-
-
-def attach_disk(st, p):
-    d = get(st, "disk", p["DiskId"])
-    get(st, "instance", p["InstanceId"])
-    d.update(Status="In_use", InstanceId=p["InstanceId"], DeleteWithInstance=p.get("DeleteWithInstance", "true") == "true")
-    return {}
-
-
-def detach_disk(st, p):
-    get(st, "disk", p["DiskId"]).update(Status="Available", InstanceId="")
-    return {}
-
-
-def modify_disk(st, p):
-    get(st, "disk", p["DiskId"])["DeleteWithInstance"] = p.get("DeleteWithInstance") == "true"
     return {}
 
 
@@ -195,11 +166,6 @@ def describe_images(st, p):
 ACTIONS = {
     "DescribeInstances": describe("instance"), "CreateInstance": create_instance,
     "StartInstance": start_instance, "DeleteInstance": delete_instance,
-    "CreateDisk": lambda st, p: {"DiskId": create(st, "disk", p, Size=p.get("Size"), Status="Available",
-                                                  InstanceId="", Type="data",
-                                                  DiskCategory=p.get("DiskCategory"))["DiskId"]},
-    "DescribeDisks": describe("disk"), "AttachDisk": attach_disk, "DetachDisk": detach_disk,
-    "ModifyDiskAttribute": modify_disk,
     "AllocateEipAddress": allocate_eip, "DescribeEipAddresses": describe("eip"),
     "AssociateEipAddress": associate_eip, "UnassociateEipAddress": unassociate_eip,
     "CreateVpc": simple_create("vpc", "VpcId", Status="Pending"), "DescribeVpcs": describe("vpc"),

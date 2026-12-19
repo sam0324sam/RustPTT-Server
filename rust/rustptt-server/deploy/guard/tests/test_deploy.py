@@ -43,14 +43,13 @@ class DeployTest(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.cfg = SiteConfig(name="s1", region="cn-x", zone="cn-x-a", server_version="1.0.0",
                               spot_types=["t1"], payg_types=["t1"], ota_keys=["ssh-ed25519 AAAAci ci"])
-        self.st = store.SiteState(disk_id="d-7", eip_ip="203.0.113.5")
+        self.st = store.SiteState(eip_ip="203.0.113.5")
         (self.dir / "s1").mkdir()
         (self.dir / "s1" / "state-seed.json").write_text("{}")
         self.bundle = self.dir / f"{NAME}.tar.gz"
         self.bundle.write_bytes(BUNDLE)
 
     def install(self, run, **kw):
-        kw.setdefault("format_new_disk", False)
         kw.setdefault("import_seed", True)
         deploy.install(self.cfg, self.st, self.dir, self.bundle, PW, run=run, sleep=lambda s: None, **kw)
 
@@ -78,19 +77,21 @@ class DeployTest(unittest.TestCase):
             self.assertIn(f"UserKnownHostsFile={known}", argv)
             self.assertIn(str(self.dir / "s1" / "deploy_ed25519_key"), argv)
 
-    def test_format_only_new_disk(self):
-        for fmt in (True, False):
-            run = Runs()
-            self.install(run, format_new_disk=fmt)
-            remote = [a for a, _ in run.calls if "install.sh" in " ".join(a)]
-            self.assertEqual(len(remote), 1)
-            text = " ".join(remote[0])
-            self.assertEqual("--format-new-disk" in text, fmt)
-            self.assertIn("--data-disk d-7", text)
-            self.assertIn("sha256sum -c SHA256SUMS", text)
-            self.assertIn(NAME, text)
-            self.assertIn("--state", text)
-            self.assertIn("--ota-key", text)
+    def test_install_arguments(self):
+        run = Runs()
+        self.install(run)
+        remote = [a for a, _ in run.calls if "install.sh" in " ".join(a)]
+        self.assertEqual(len(remote), 1)
+        text = " ".join(remote[0])
+        self.assertNotIn("disk", text)
+        self.assertNotIn("--format-new-disk", text)
+        self.assertIn("sha256sum -c SHA256SUMS", text)
+        self.assertIn(NAME, text)
+        self.assertIn("--state", text)
+        self.assertIn("--ota-key", text)
+        run = Runs()
+        self.install(run, import_seed=False)
+        self.assertNotIn("--state", " ".join(a for c, _ in run.calls for a in c))
 
     def test_seed_removed_after_install(self):
         run = Runs()
@@ -179,29 +180,12 @@ class UpTest(unittest.TestCase):
         s = self.api.state()
         for kind in ("vpc", "vswitch", "sg", "eip", "instance", "keypair"):
             self.assertEqual(len(s[kind]), 1, kind)
-        self.assertEqual(len([d for d in s["disk"].values() if d["Type"] == "data"]), 1)
         st = store.load(self.data, "s1")
         self.assertEqual(st.deployed_instance_id, st.instance_id)
         self.assertNotEqual(st.instance_id, "")
         self.assertEqual(len(self.sent), 2)
         self.assertIn("203.0.113", self.sent[0][1])
-        # only the first run formats the disk it just created
-        installs = [" ".join(a) for a, _ in self.runs.calls if "install.sh" in " ".join(a)]
-        self.assertEqual(["--format-new-disk" in i for i in installs], [True, False])
         self.assertEqual(self.runs.calls[0][0][0], "ssh")
-        self.assertFalse(store.load(self.data, "s1").disk_needs_format)
-
-    def test_format_flag_survives_a_failed_install(self):
-        self.seed()
-        self.runs = Runs(rc=1, stderr="boom")
-        with self.assertRaises(deploy.DeployError):
-            self.up()
-        self.assertTrue(store.load(self.data, "s1").disk_needs_format)
-        self.runs = Runs()
-        self.up()  # the disk is no longer "new", but it was never formatted: the rerun must still ask for it
-        install = [" ".join(a) for a, _ in self.runs.calls if "install.sh" in " ".join(a)][0]
-        self.assertIn("--format-new-disk", install)
-        self.assertFalse(store.load(self.data, "s1").disk_needs_format)
 
 
 if __name__ == "__main__":
