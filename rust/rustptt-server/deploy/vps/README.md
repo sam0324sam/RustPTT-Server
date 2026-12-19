@@ -13,6 +13,7 @@ under systemd.
 | State: TLS certificate, SuperUser hash, channels | `/var/lib/rustptt-server/rustptt-server.json` (0600 rustptt) |
 | Service: user `rustptt`, hardened, restarts on failure (`Restart=always`, `RestartSec=2`) | `rustptt-server.service` |
 | Crash and hang recovery: `Type=notify`, `NotifyAccess=main`, `WatchdogSec=30`, `TimeoutStartSec=30`, `TimeoutAbortSec=10`, `TimeoutStopSec=20`; the binary aborts on panic (`panic=abort` in the `listening` line) | `rustptt-server.service` |
+| Daily state backup: copies the state file to `backup/rustptt-server-YYYYMMDD.json` (0600), keeps the newest 14 | `rustptt-state-backup.timer`, `/usr/local/bin/rustptt-state-backup`, `/var/lib/rustptt-server/backup/` |
 | Firewall: own nftables table `inet rustptt`, drops inbound except ssh and the server port; outbound untouched | `rustptt-firewall.service` |
 | Swap file, only if the machine has none; `vm.swappiness=10` | 1 GB by default |
 | journald limit | 200 MB |
@@ -61,6 +62,20 @@ systemctl status rustptt-server
 journalctl -u rustptt-server -f                  # live log, including denoise stats
 nano /etc/rustptt-server/rustptt-server.env && systemctl restart rustptt-server
 ```
+
+### State backups
+
+A systemd timer copies the state file once a day (plus up to 30 minutes of random delay; a missed run happens at the next boot) to `/var/lib/rustptt-server/backup/rustptt-server-YYYYMMDD.json` and keeps the newest 14. Check with `systemctl list-timers rustptt-state-backup.timer`; run one now with `systemctl start rustptt-state-backup.service`.
+
+Restore one:
+
+```bash
+systemctl stop rustptt-server
+install -m 0600 -o rustptt -g rustptt /var/lib/rustptt-server/backup/rustptt-server-YYYYMMDD.json /var/lib/rustptt-server/rustptt-server.json
+systemctl start rustptt-server
+```
+
+These backups are on the same system disk, so they protect against a damaged or deleted state file but not against losing the instance. Offsite copies are a separate step.
 
 `install.sh --help` lists the install options. Running it again is an upgrade.
 

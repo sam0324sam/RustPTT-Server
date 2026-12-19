@@ -56,7 +56,9 @@ docker run --rm \
     install -m 0755 /target/$target/release/rustptt-server \$s/
     install -m 0755 /deploy/install.sh \$s/
     install -m 0755 /ota/rustptt-ota-receive \$s/
+    install -m 0755 /deploy/rustptt-state-backup \$s/
     install -m 0644 /deploy/rustptt-server.service /deploy/rustptt-firewall.service /deploy/rustptt-server-datadisk.conf \$s/
+    install -m 0644 /deploy/rustptt-state-backup.service /deploy/rustptt-state-backup.timer \$s/
     echo '$version_line' >\$s/VERSION
     (cd \$s && sha256sum rustptt-server rustptt-ota-receive >SHA256SUMS)
     tar -czf /out/$name.tar.gz --owner=0 --group=0 -C /tmp $name

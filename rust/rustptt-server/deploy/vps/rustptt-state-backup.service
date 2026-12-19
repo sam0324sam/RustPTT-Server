@@ -1,0 +1,15 @@
+[Unit]
+Description=RustPTT-Server daily state backup
+
+[Service]
+Type=oneshot
+User=rustptt
+Group=rustptt
+UMask=0077
+ExecStart=/usr/local/bin/rustptt-state-backup
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rustptt-server
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes

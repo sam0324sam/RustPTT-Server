@@ -131,6 +131,21 @@ echo "info memory: $(free -m | awk '/^Mem:/ {print $3 " MiB used of " $2}')"
 echo "info journal: $(journalctl -u rustptt-server -o cat | grep -E 'listening' | tail -n1)"
 EOF
 
+echo "### state backup"
+run_checks <<'EOF'
+b=/var/lib/rustptt-server/backup
+check "backup timer enabled"   "systemctl is-enabled --quiet rustptt-state-backup.timer && systemctl is-active --quiet rustptt-state-backup.timer"
+systemctl start rustptt-state-backup.service
+check "backup written 0600"    "f=$b/rustptt-server-\$(date +%Y%m%d).json; [ \$(stat -c %a:%U \$f) = 600:rustptt ] && cmp -s \$f /var/lib/rustptt-server/rustptt-server.json && [ \$(stat -c %a:%U $b) = 700:rustptt ] && ! test -e $b/.tmp"
+for d in 20260101 20260102 20260103 20260104 20260105 20260106 20260107 20260108 20260109 20260110 20260111 20260112 20260113 20260114 20260115 20260116; do
+  cp /var/lib/rustptt-server/rustptt-server.json $b/rustptt-server-$d.json
+done
+echo keep >$b/unrelated.txt
+systemctl start rustptt-state-backup.service
+check "keeps newest 14"        "[ \$(ls $b/rustptt-server-*.json | wc -l) -eq 14 ] && [ -f $b/rustptt-server-\$(date +%Y%m%d).json ] && [ ! -e $b/rustptt-server-20260101.json ] && [ -f $b/unrelated.txt ]"
+rm -f $b/rustptt-server-2026*.json $b/unrelated.txt
+EOF
+
 echo "### ota: push an apk over ssh like CI"
 # Same bundle shape as CI: latest.apk + latest.json in a tar on stdin.
 push_apk() {  # push_apk VERSION_NAME CODE: 200 KiB of new random data every time

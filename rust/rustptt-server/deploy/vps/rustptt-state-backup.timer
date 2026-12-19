@@ -1,0 +1,10 @@
+[Unit]
+Description=RustPTT-Server daily state backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

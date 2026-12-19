@@ -319,6 +319,12 @@ docker compose up -d
 | `logs/<名稱>/<日期>/` | 上傳的日誌 `*.log.gz` |
 | `requests/` | 等待送出的遠端日誌請求 |
 
+### 狀態備份（VPS）
+
+`install.sh` 會裝一個每日 systemd timer（`rustptt-state-backup.timer`），把 `rustptt-server.json` 複製到 `/var/lib/rustptt-server/backup/rustptt-server-YYYYMMDD.json`（0600），只保留最新 14 份。還原：先 `systemctl stop rustptt-server`，用 `install -m 0600 -o rustptt -g rustptt <備份檔> /var/lib/rustptt-server/rustptt-server.json` 覆蓋狀態檔，再 `systemctl start rustptt-server`。
+
+備份和狀態檔在同一顆系統碟，只能防狀態檔損毀或誤刪，不能防整台主機遺失；異地備份需另外處理。
+
 ### 更新 APK
 
 把新版放進 OTA 目錄，**先放 `latest.apk`，再放 `latest.json`**：

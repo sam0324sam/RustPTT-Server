@@ -1,0 +1,30 @@
+#!/bin/sh
+# Daily copy of the server state (certificate, SuperUser hash, channels) kept next to it.
+# The server writes the state file atomically, so a plain read is always a complete file.
+# These copies sit on the same disk: they cover a corrupt or deleted state file, not a lost instance.
+set -eu
+umask 0077
+state=/var/lib/rustptt-server/rustptt-server.json
+dir=/var/lib/rustptt-server/backup
+keep=14
+
+if [ ! -f "$state" ]; then
+  echo "rustptt-state-backup: $state does not exist yet, nothing to back up"
+  exit 0
+fi
+
+mkdir -p "$dir"
+chmod 0700 "$dir"
+dest="$dir/rustptt-server-$(date +%Y%m%d).json"
+cp "$state" "$dir/.tmp"
+chmod 0600 "$dir/.tmp"
+mv -f "$dir/.tmp" "$dest"
+
+# Names sort by date, so the oldest come first; only our own pattern is ever touched.
+total=$(ls "$dir"/rustptt-server-*.json | wc -l)
+if [ "$total" -gt "$keep" ]; then
+  ls "$dir"/rustptt-server-*.json | head -n "$((total - keep))" | while read -r old; do
+    rm -f -- "$old"
+  done
+fi
+echo "rustptt-state-backup: wrote $dest ($(ls "$dir"/rustptt-server-*.json | wc -l) kept)"

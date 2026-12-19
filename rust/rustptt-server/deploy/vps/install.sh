@@ -509,8 +509,11 @@ step "installing $BIN_DST"
 install -m 0755 "$here/rustptt-server" "$BIN_DST.new"
 mv -f "$BIN_DST.new" "$BIN_DST"
 install -m 0644 "$here/rustptt-server.service" "$UNIT_DIR/rustptt-server.service"
+install -m 0755 "$here/rustptt-state-backup" /usr/local/bin/rustptt-state-backup
+install -m 0644 "$here/rustptt-state-backup.service" "$here/rustptt-state-backup.timer" "$UNIT_DIR/"
 
 systemctl daemon-reload
+systemctl enable -q --now rustptt-state-backup.timer
 if [ "$firewall" -eq 1 ]; then
   systemctl enable -q rustptt-firewall.service
   systemctl restart rustptt-firewall.service
