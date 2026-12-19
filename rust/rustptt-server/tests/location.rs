@@ -382,3 +382,57 @@ async fn login_and_logout_push_session_changes() {
     assert_eq!((m.name(), m.session()), ("Hiyoko", radio.session));
     assert_ne!(radio.session, 0);
 }
+
+#[tokio::test]
+async fn repeated_subscribe_keeps_the_phone_connected() {
+    const RADIOS: usize = 8;
+    const POINTS: u64 = 250;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    // Several members with long tracks, so 50 snapshots add up to well over the 2 MiB control cap.
+    let now = now_ms();
+    let mut radios = Vec::new();
+    for r in 0..RADIOS {
+        let mut radio = connect_tls(srv.addr, &Identity::new()).await;
+        radio.login_as(&format!("Radio{r}"), "", 1).await.unwrap();
+        for batch in 0..POINTS / 50 {
+            let fixes = (1..=50)
+                .map(|i| {
+                    let seq = batch * 50 + i;
+                    fix(seq, now - (POINTS as i64 - seq as i64) * 1_000)
+                })
+                .collect();
+            assert_eq!(report(&mut radio, batch + 1, fixes).await, Some((batch + 1) * 50));
+        }
+        radios.push(radio);
+    }
+    let mut phone = connect_tls(srv.addr, &Identity::new()).await;
+    phone.login_as("Phone", "", 2).await.unwrap();
+    for _ in 0..50 {
+        phone.send(MsgType::RustpttLocation, &loc(Kind::Subscribe)).await;
+    }
+    phone.send(MsgType::Ping, &mp::Ping { timestamp: Some(424_242), ..Default::default() }).await;
+    // Read everything until the line goes quiet: the ping answer and the last snapshot.
+    let (mut pong, mut last) = (false, None::<mp::RustpttLocation>);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(1_000), phone.recv()).await {
+            Ok(Some((MsgType::Ping, b))) => {
+                pong |= <mp::Ping as prost::Message>::decode(b).unwrap().timestamp == Some(424_242);
+            }
+            Ok(Some((MsgType::RustpttLocation, b))) => {
+                last = Some(<mp::RustpttLocation as prost::Message>::decode(b).unwrap());
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("phone was disconnected"),
+            Err(_) => break,
+        }
+    }
+    assert!(pong, "the ping was answered");
+    let last = last.expect("a snapshot arrived");
+    assert_eq!(last.kind(), Kind::Snapshot);
+    assert!(!last.more(), "the last snapshot is complete");
+    assert_eq!(last.members.len(), RADIOS);
+    assert!(last.members.iter().all(|m| m.track.len() == POINTS as usize));
+    assert!(alive(&mut phone).await);
+    assert!(!radios.is_empty());
+}

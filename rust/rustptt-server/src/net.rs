@@ -4,13 +4,13 @@ use crate::config::Config;
 use crate::guard::{ip_key, LogGate, PreAuthGuard};
 use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
-use crate::server::{Flow, Out, Server, LOG_GATE_EVERY, OUT_QUEUE};
+use crate::server::{Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE};
 use crate::state::Store;
 use crate::tls;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -197,31 +197,10 @@ async fn connection(
         .map(|c| tls::cert_hash(c.as_ref()))
         .unwrap_or_default();
 
-    let (tx, mut rx) = mpsc::channel::<Out>(OUT_QUEUE);
+    let (tx, rx) = mpsc::channel::<Out>(OUT_QUEUE);
     let client = server.register(peer, cert_hash, tx, Some(preauth));
-    let (mut rd, mut wr) = tokio::io::split(tls);
-
-    let writer = tokio::spawn(async move {
-        while let Some(out) = rx.recv().await {
-            let (f, permit) = match out {
-                Out::Frame(f) => (f, None),
-                Out::Bulk(f, permit) => (f, Some(permit)),
-                Out::Close => break,
-            };
-            let written = wr.write_all(&f).await;
-            // A bulk frame's permit is released once it is written, which lets the next one in.
-            drop(permit);
-            if written.is_err() {
-                break;
-            }
-            // Flush once the queue is drained, so bursts become one TLS write.
-            if rx.is_empty() && wr.flush().await.is_err() {
-                break;
-            }
-        }
-        let _ = wr.flush().await;
-        let _ = wr.shutdown().await;
-    });
+    let (mut rd, wr) = tokio::io::split(tls);
+    let writer = spawn_writer(wr, rx, client.queue());
 
     client.send(Server::version_frame());
 
@@ -267,7 +246,88 @@ async fn connection(
     server.unregister(&client, reason);
     client.release_preauth();
     client.close();
-    if tokio::time::timeout(Duration::from_secs(2), writer).await.is_err() {
-        debug!(session = client.session, "writer did not finish in time");
+    if !finish_writer(writer, WRITER_GRACE).await {
+        debug!(session = client.session, "writer did not finish in time; aborted");
+    }
+}
+
+/// How long a closing connection's writer may take to flush before it is aborted.
+pub(crate) const WRITER_GRACE: Duration = Duration::from_secs(2);
+
+/// Writes a connection's queued frames to `wr` until `Out::Close` or a write error.
+pub(crate) fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
+    mut wr: W,
+    mut rx: mpsc::Receiver<Out>,
+    queue: Arc<OutQueue>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(out) = rx.recv().await {
+            queue.dequeued(&out);
+            let (f, permit) = match out {
+                Out::Frame(f) | Out::Voice(f) => (f, None),
+                Out::Bulk(f, permit) => (f, Some(permit)),
+                Out::Close => break,
+            };
+            let written = wr.write_all(&f).await;
+            // A bulk frame's permit is released once it is written, which lets the next one in.
+            drop(permit);
+            if written.is_err() {
+                break;
+            }
+            // Flush once the queue is drained, so bursts become one TLS write.
+            if rx.is_empty() && wr.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.flush().await;
+        let _ = wr.shutdown().await;
+    })
+}
+
+/// Waits up to `grace` for a closing connection's writer. True if it ended by itself, false
+/// if it was aborted (the peer stopped reading).
+pub(crate) async fn finish_writer(mut writer: JoinHandle<()>, grace: Duration) -> bool {
+    if tokio::time::timeout(grace, &mut writer).await.is_ok() {
+        return true;
+    }
+    writer.abort();
+    // Wait for the abort, so the writer's half of the stream is dropped before we return.
+    let _ = writer.await;
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Client;
+    use bytes::Bytes;
+
+    #[tokio::test]
+    async fn writer_is_aborted_after_grace_when_peer_stops_reading() {
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let c = Client::new(1, "127.0.0.1:1".parse().unwrap(), String::new(), tx, Instant::now());
+        let writer = spawn_writer(ours, rx, c.queue());
+        c.send(Bytes::from(vec![0u8; 64 * 1024]));
+        c.close();
+        assert!(!finish_writer(writer, Duration::from_millis(200)).await, "a stuck writer must be aborted");
+        // The aborted writer dropped its end: the peer sees what fit in the pipe, then EOF.
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut rest)).await.unwrap().unwrap();
+        assert!(n <= 1024);
+    }
+
+    #[tokio::test]
+    async fn writer_that_finishes_is_not_aborted() {
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let c = Client::new(1, "127.0.0.1:1".parse().unwrap(), String::new(), tx, Instant::now());
+        let writer = spawn_writer(ours, rx, c.queue());
+        c.send(Bytes::from_static(b"bye"));
+        c.close();
+        assert!(finish_writer(writer, Duration::from_secs(2)).await);
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"bye");
     }
 }

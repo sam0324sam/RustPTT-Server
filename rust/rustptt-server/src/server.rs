@@ -14,7 +14,7 @@ use bytes::Bytes;
 use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -46,15 +46,58 @@ const SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
 /// Outgoing queue depth per client. Control messages that do not fit disconnect the client
 /// (it is not reading); voice that does not fit is dropped.
 pub const OUT_QUEUE: usize = 1024;
+/// Control bytes (`Out::Frame`) that may wait in one client's queue. A client over this is not
+/// reading and is disconnected. Bulk frames (OTA, map snapshots) and voice are not counted.
+pub const OUT_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// `TextMessage`s naming more `session` or `channel_id` targets than this are ignored.
+pub const MAX_TEXT_TARGETS: usize = 256;
 
-/// Bulk frames (OTA data) that may sit in one client's queue at the same time.
+/// Bulk frames (OTA data, map snapshots) that may sit in one client's queue at the same time.
 pub const BULK_PERMITS: usize = 2;
 
 pub enum Out {
+    /// A control frame, counted toward `OUT_QUEUE_MAX_BYTES` until the writer takes it.
     Frame(Bytes),
+    /// A voice frame over the TCP tunnel; dropped when the queue is full, never counted.
+    Voice(Bytes),
     /// A bulk frame; the writer drops the permit once the frame is written.
     Bulk(Bytes, OwnedSemaphorePermit),
     Close,
+}
+
+/// Byte accounting for one client's outgoing queue, shared by the client handle and its writer.
+#[derive(Default)]
+pub struct OutQueue {
+    ctrl: AtomicUsize,
+}
+
+impl OutQueue {
+    /// Control bytes queued and not yet taken by the writer.
+    pub fn ctrl_bytes(&self) -> usize {
+        self.ctrl.load(Ordering::Acquire)
+    }
+
+    /// The writer calls this for every item it receives, before writing it.
+    pub(crate) fn dequeued(&self, out: &Out) {
+        if let Out::Frame(f) = out {
+            self.release(f.len());
+        }
+    }
+
+    /// Adds `len` control bytes; returns the new total.
+    fn reserve(&self, len: usize) -> usize {
+        self.ctrl.fetch_add(len, Ordering::AcqRel) + len
+    }
+
+    fn release(&self, len: usize) {
+        // Saturating, so an accounting slip can never wrap into a huge backlog.
+        let mut cur = self.ctrl.load(Ordering::Acquire);
+        while let Err(actual) =
+            self.ctrl.compare_exchange_weak(cur, cur.saturating_sub(len), Ordering::AcqRel, Ordering::Acquire)
+        {
+            cur = actual;
+        }
+    }
 }
 
 /// Connection-level handle shared between the connection task, the UDP loop and the router.
@@ -75,6 +118,9 @@ pub struct Client {
     last_activity_ms: AtomicU64,
     /// This connection's per-IP pre-auth slot, held until it authenticates or becomes a probe.
     preauth: Mutex<Option<PreAuthGuard>>,
+    queue: Arc<OutQueue>,
+    /// The task sending the latest map snapshot, if any (one per connection).
+    snapshot_task: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl Client {
@@ -94,7 +140,14 @@ impl Client {
             connected_at: now,
             last_activity_ms: AtomicU64::new(now.duration_since(epoch).as_millis() as u64),
             preauth: Mutex::new(None),
+            queue: Arc::new(OutQueue::default()),
+            snapshot_task: Mutex::new(None),
         }
+    }
+
+    /// The byte accounting this client's writer must update (`OutQueue::dequeued`).
+    pub fn queue(&self) -> Arc<OutQueue> {
+        self.queue.clone()
     }
 
     /// Frees the per-IP pre-auth slot (the connection left `Pending`, or is closing).
@@ -103,11 +156,27 @@ impl Client {
         drop(guard);
     }
 
-    /// Queues a control frame; a client whose queue is full is disconnected.
+    /// Queues a control frame. A client whose queue is full, or whose queued control frames
+    /// would exceed `OUT_QUEUE_MAX_BYTES`, is not reading and is disconnected.
     pub fn send(&self, frame: Bytes) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(Out::Frame(frame)) {
-            warn!(session = self.session, "outgoing queue full, disconnecting");
-            self.cancel.cancel();
+        let len = frame.len();
+        // Counted before the send: the writer may take the frame (and subtract it) at once.
+        let queued_bytes = self.queue.reserve(len);
+        if queued_bytes > OUT_QUEUE_MAX_BYTES {
+            self.queue.release(len);
+            // Broadcasts may still reach it before it unregisters: warn once.
+            if !self.cancel.is_cancelled() {
+                warn!(session = self.session, queued_bytes, "outgoing control backlog over 2 MiB, disconnecting");
+                self.cancel.cancel();
+            }
+            return;
+        }
+        if let Err(e) = self.tx.try_send(Out::Frame(frame)) {
+            self.queue.release(len);
+            if let mpsc::error::TrySendError::Full(_) = e {
+                warn!(session = self.session, "outgoing queue full, disconnecting");
+                self.cancel.cancel();
+            }
         }
     }
 
@@ -143,9 +212,23 @@ impl Client {
         }
     }
 
+    /// Makes `h` the connection's map snapshot sender, aborting the previous one.
+    pub fn set_snapshot_task(&self, h: tokio::task::AbortHandle) {
+        let old = self.snapshot_task.lock().unwrap_or_else(PoisonError::into_inner).replace(h);
+        if let Some(old) = old {
+            old.abort();
+        }
+    }
+
+    pub fn abort_snapshot(&self) {
+        if let Some(old) = self.snapshot_task.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            old.abort();
+        }
+    }
+
     /// Queues a voice frame over TCP; dropped if the queue is full.
     pub fn send_voice(&self, frame: Bytes) {
-        let _ = self.tx.try_send(Out::Frame(frame));
+        let _ = self.tx.try_send(Out::Voice(frame));
     }
 
     pub fn close(&self) {
@@ -481,6 +564,7 @@ impl Server {
     /// Removes a connection (idempotent; only removes the exact handle given).
     pub fn unregister(&self, client: &Arc<Client>, reason: &str) {
         client.abort_ota();
+        client.abort_snapshot();
         let mut w = self.world.lock().unwrap();
         let Some(conn) = w.conns.get(&client.session) else { return };
         if !Arc::ptr_eq(&conn.client, client) {
@@ -1116,6 +1200,15 @@ impl Server {
 
     fn text_message(&self, client: &Arc<Client>, m: mp::TextMessage) {
         use mp::permission_denied::DenyType;
+        if m.session.len() > MAX_TEXT_TARGETS || m.channel_id.len() > MAX_TEXT_TARGETS {
+            debug!(
+                session = client.session,
+                sessions = m.session.len(),
+                channels = m.channel_id.len(),
+                "TextMessage with too many targets ignored"
+            );
+            return;
+        }
         let w = self.world.lock().unwrap();
         let Some(u) = w.user(client.session) else { return };
         if u.perms() & perm::TEXT_MESSAGE == 0 {
@@ -1319,8 +1412,9 @@ impl Server {
             match kind {
                 Kind::Subscribe => {
                     // Subscribed before the snapshot is read, so a point stored meanwhile is in
-                    // the snapshot or pushed as an UPDATE. That UPDATE can reach the phone just
-                    // before the snapshot (the snapshot is queued after the locks are released).
+                    // the snapshot or pushed as an UPDATE. That UPDATE can reach the phone
+                    // before the snapshot (the snapshot is sent on the bulk path after the locks
+                    // are released).
                     u.subscribed = true;
                     let online: HashMap<String, u32> =
                         w.authed().map(|(c, u)| (u.name.to_lowercase(), c.session)).collect();
@@ -1342,9 +1436,18 @@ impl Server {
             let members = self.locations().members(&online, m.since_ms());
             let chunks = crate::location::snapshot_chunks(members, SNAPSHOT_MAX_BYTES);
             debug!(session = client.session, batches = chunks.len(), "location snapshot");
-            for chunk in chunks {
-                client.send(frame(MsgType::RustpttLocation, &chunk));
-            }
+            let frames: Vec<Bytes> = chunks.iter().map(|chunk| frame(MsgType::RustpttLocation, chunk)).collect();
+            // On the bulk path: a large snapshot waits for the phone to read instead of filling
+            // the control queue. A newer SUBSCRIBE replaces a snapshot still being sent.
+            let c = client.clone();
+            let task = tokio::spawn(async move {
+                for f in frames {
+                    if !c.send_wait(f).await {
+                        return;
+                    }
+                }
+            });
+            client.set_snapshot_task(task.abort_handle());
             return;
         }
 
@@ -1566,5 +1669,71 @@ mod tests {
         let Some(Out::Bulk(_, _p3)) = rx.recv().await else { panic!("expected a bulk frame") };
         assert!(t2.await.unwrap() && t3.await.unwrap());
         assert!(!c.cancel.is_cancelled(), "a full queue must not disconnect the client");
+    }
+
+    #[tokio::test]
+    async fn control_backlog_over_cap_disconnects() {
+        let (c, _rx) = client(1024);
+        let mib = Bytes::from(vec![0u8; 1024 * 1024]);
+        c.send(mib.clone());
+        c.send(mib.clone());
+        assert!(!c.cancel.is_cancelled(), "exactly 2 MiB is allowed");
+        assert_eq!(c.queue().ctrl_bytes(), OUT_QUEUE_MAX_BYTES);
+        c.send(mib);
+        assert!(c.cancel.is_cancelled());
+        assert_eq!(c.queue().ctrl_bytes(), OUT_QUEUE_MAX_BYTES, "the refused frame is not counted");
+    }
+
+    #[tokio::test]
+    async fn bulk_frames_do_not_count_toward_control_cap() {
+        let (c, _rx) = client(1024);
+        let big = Bytes::from(vec![0u8; 1536 * 1024]);
+        assert!(c.send_wait(big.clone()).await);
+        assert!(c.send_wait(big).await);
+        let small = Bytes::from_static(b"small control frame");
+        c.send(small.clone());
+        assert!(!c.cancel.is_cancelled());
+        assert_eq!(c.queue().ctrl_bytes(), small.len());
+    }
+
+    #[tokio::test]
+    async fn voice_frames_do_not_count_toward_control_cap() {
+        let (c, mut rx) = client(1024);
+        c.send_voice(Bytes::from_static(b"voice"));
+        assert_eq!(c.queue().ctrl_bytes(), 0);
+        let out = rx.recv().await.unwrap();
+        c.queue().dequeued(&out);
+        assert_eq!(c.queue().ctrl_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn writer_releases_control_budget_as_it_writes() {
+        use tokio::io::AsyncReadExt;
+        let (c, rx) = client(1024);
+        let (ours, mut peer) = tokio::io::duplex(64 * 1024);
+        let writer = crate::net::spawn_writer(ours, rx, c.queue());
+        let mib = Bytes::from(vec![7u8; 1024 * 1024]);
+        c.send(mib.clone());
+        c.send(mib.clone());
+        let mut got = vec![0u8; 2 * 1024 * 1024];
+        tokio::time::timeout(Duration::from_secs(10), peer.read_exact(&mut got)).await.unwrap().unwrap();
+        assert!(got.iter().all(|&b| b == 7));
+        assert_eq!(c.queue().ctrl_bytes(), 0);
+        // Without the writer's release this would make 3 MiB and disconnect.
+        c.send(mib);
+        assert!(!c.cancel.is_cancelled());
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn new_snapshot_task_aborts_the_previous_one() {
+        let (c, _rx) = client(4);
+        let first = tokio::spawn(std::future::pending::<()>());
+        c.set_snapshot_task(first.abort_handle());
+        let second = tokio::spawn(std::future::pending::<()>());
+        c.set_snapshot_task(second.abort_handle());
+        assert!(first.await.unwrap_err().is_cancelled());
+        c.abort_snapshot();
+        assert!(second.await.unwrap_err().is_cancelled());
     }
 }

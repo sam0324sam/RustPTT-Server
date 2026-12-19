@@ -344,6 +344,30 @@ async fn text_messages_reach_channel_and_direct_targets() {
 }
 
 #[tokio::test]
+async fn text_message_with_too_many_targets_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let mut a = logged_in(srv.addr, "Alice").await;
+    let mut b = logged_in(srv.addr, "Bob").await;
+    // 257 targets (one over the cap), B among them: dropped whole.
+    let mut session: Vec<u32> = (100_000..100_256).collect();
+    session.push(b.session);
+    a.send(MsgType::TextMessage, &mp::TextMessage { session, message: "too many".into(), ..Default::default() }).await;
+    b.expect_none(MsgType::TextMessage, Duration::from_millis(500)).await;
+    let mut channel_id: Vec<u32> = (100_000..100_256).collect();
+    channel_id.push(0);
+    a.send(MsgType::TextMessage, &mp::TextMessage { channel_id, message: "too many".into(), ..Default::default() }).await;
+    b.expect_none(MsgType::TextMessage, Duration::from_millis(500)).await;
+    // Exactly 256 targets is still allowed.
+    let mut session: Vec<u32> = (100_000..100_255).collect();
+    session.push(b.session);
+    a.send(MsgType::TextMessage, &mp::TextMessage { session, message: "ok".into(), ..Default::default() }).await;
+    let m: mp::TextMessage = b.expect_msg(MsgType::TextMessage).await;
+    assert_eq!(m.message, "ok");
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn legacy_info_ping_for_healthcheck() {
     let dir = tempfile::tempdir().unwrap();
     let srv = start(test_config(dir.path())).await;
