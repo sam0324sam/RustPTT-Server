@@ -59,6 +59,8 @@ export SSH_OPTS="-o Port=2222 -o IdentityFile=$key_dir/id -o IdentitiesOnly=yes 
 read -r -a ssh_opts <<<"$SSH_OPTS"
 for _ in $(seq 1 30); do ssh "${ssh_opts[@]}" "$host" true 2>/dev/null && break; sleep 1; done
 remote() { ssh "${ssh_opts[@]}" "$host" "$@"; }
+# Same, through docker exec: works while the ssh rate limit is rejecting new connections.
+remote_docker() { MSYS_NO_PATHCONV=1 docker exec -i "$name" sh -c "$*"; }
 
 # Shell helpers for the check blocks run on the VPS.
 lib='set -u
@@ -95,7 +97,7 @@ fail=0
 run_checks() {
   local vars=""
   [ $# -eq 0 ] || vars=$(printf ' %q' "$@")
-  { printf '%s\n' "$lib"; cat; echo 'exit $fail'; } | remote "env$vars bash -s" || fail=1
+  { printf '%s\n' "$lib"; cat; echo 'exit $fail'; } | ${run_via:-remote} "env$vars bash -s" || fail=1
 }
 
 echo "### fresh install"
@@ -116,6 +118,8 @@ check "denoise loaded"              "journalctl -u rustptt-server -o cat | grep 
 check "ota account restricted"      "f=/home/rustptt-ota/.ssh/authorized_keys; [ \$(stat -c %a:%U \$f) = 600:rustptt-ota ] && [ \$(grep -c . \$f) -ge 1 ] && ! grep -v '^restrict,command=\"/usr/local/bin/rustptt-ota-receive /var/lib/rustptt-ota\" ssh-' \$f | grep -q ."
 check "ota dir and env"             "[ \$(stat -c %a:%U /var/lib/rustptt-ota) = 755:rustptt-ota ] && grep -q '^RUSTPTT_OTA_DIR=/var/lib/rustptt-ota\$' /etc/rustptt-server/rustptt-server.env && [ \$(passwd -S rustptt-ota | cut -d' ' -f2) = L ]"
 check "firewall allows ssh on 22"   "nft list chain inet rustptt input | grep -E 'tcp dport .*22.*accept'"
+check "ssh new-connection limit"      "nft list chain inet rustptt input | grep -q 'limit rate over 10/minute burst 20 packets'"
+check "RustPTT new-connection limit"  "nft list chain inet rustptt input | grep -q 'limit rate over 30/minute burst 60 packets'"
 echo "info server RSS: $(ps -o rss= -C rustptt-server | awk '{printf "%.0f MiB", $1/1024}')"
 echo "info memory: $(free -m | awk '/^Mem:/ {print $3 " MiB used of " $2}')"
 echo "info journal: $(journalctl -u rustptt-server -o cat | grep -E 'listening' | tail -n1)"
@@ -203,6 +207,24 @@ run_checks c="$c" mnt="$mnt" <<'EOF'
 check "disk taken over within 35 s" "log_since \"\$c\" \"locations: disk mode.*\$mnt\" 35"
 check "sentinel survived"           "[ -f \$mnt/sentinel ]"
 check "ota setup kept without --ota-key" "[ \$(grep -c '^restrict,command=' /home/rustptt-ota/.ssh/authorized_keys) -eq 1 ] && grep -q '^RUSTPTT_OTA_DIR=' /etc/rustptt-server/rustptt-server.env"
+EOF
+
+echo "### firewall: ssh flood"
+# An ssh session opened before the flood must survive it; voice must not notice. Everything
+# after the flood goes through docker exec, because new ssh connections are rate limited now.
+ssh "${ssh_opts[@]}" "$host" 'sleep 25; echo alive' >"$key_dir/alive" 2>/dev/null &
+alive_pid=$!
+sleep 2
+for _ in $(seq 1 40); do
+  timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2222' >/dev/null 2>&1 &
+done
+wait $(jobs -p | grep -vx "$alive_pid") 2>/dev/null || true
+wait "$alive_pid" || true
+alive=$(cat "$key_dir/alive")
+run_via=remote_docker run_checks alive="$alive" <<'EOF'
+check "established ssh survives a connection flood" "[ \"\$alive\" = alive ]"
+check "flood hit the ssh limit"     "nft list chain inet rustptt input | grep -E '@rl_ssh4.*counter packets [1-9]'"
+check "voice unaffected by the flood" "udp_ping"
 EOF
 
 exit $fail

@@ -159,7 +159,7 @@ cd rustptt-server-<ver>-linux-x86_64        # 解開後含 rustptt-server 的資
 `install.sh` 會：安裝 `/usr/local/bin/rustptt-server`；建立系統帳號 `rustptt` 與強化過的 `rustptt-server.service`；
 寫入設定檔 `/etc/rustptt-server/rustptt-server.env`（0600）；狀態放在 `/var/lib/rustptt-server`；
 沒有 swap 時建立 1 GB swap 檔；journald 上限 200 MB；並安裝 nftables 防火牆 `rustptt-firewall.service`
-（**入站只放行 ssh 與伺服器埠**；機器上有其他服務時加 `--no-firewall`）。
+（**入站只放行 ssh 與伺服器埠**；對每個來源位址限制新建 TCP 連線：RustPTT 每分鐘 30 條（突發 60）、ssh 每分鐘 10 條（突發 20），UDP 語音不限；已建立的 ssh 連線不受限制；機器上有其他服務時加 `--no-firewall`）。
 
 常用選項（`./install.sh --help` 看全部）：
 

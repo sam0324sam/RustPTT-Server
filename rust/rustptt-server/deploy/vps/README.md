@@ -36,6 +36,11 @@ rust/rustptt-server/deploy/vps/deploy.sh --build root@VPS_IP
 Also open **64738 TCP and UDP** in the cloud provider's security group. The VPS firewall
 only filters what reaches the machine.
 
+The firewall also limits NEW TCP connections per source address: RustPTT 30/minute (burst 60),
+ssh 10/minute (burst 20). Established connections and UDP are never limited. If you get locked
+out of ssh by too many quick connections, wait 1-2 minutes and try again (or use the provider's
+console); reuse one session instead of opening many.
+
 CI builds the same bundle on every push to master. Download it with:
 
 ```bash
