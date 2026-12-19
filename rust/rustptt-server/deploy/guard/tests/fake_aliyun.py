@@ -72,8 +72,10 @@ def describe(kind):
 def create_instance(st, p):
     if p.get("InstanceType") in st["faults"].get("no_stock", []):
         raise Fail("OperationDenied.NoStock")
+    extra = {k: p.get(k) for k in ("UserData", "KeyPairName", "ImageId", "SecurityGroupId", "VSwitchId",
+                                   "SpotInterruptionBehavior")}
     r = create(st, "instance", p, Status="Stopped", InstanceType=p.get("InstanceType"),
-               SpotStrategy=p.get("SpotStrategy", "NoSpot"))
+               SpotStrategy=p.get("SpotStrategy", "NoSpot"), **extra)
     return {"InstanceId": r["InstanceId"]}
 
 
@@ -85,9 +87,12 @@ def start_instance(st, p):
 def delete_instance(st, p):
     get(st, "instance", p["InstanceId"])
     del st["instance"][p["InstanceId"]]
-    for d in st["disk"].values():
+    for did, d in list(st["disk"].items()):
         if d.get("InstanceId") == p["InstanceId"]:
-            d.update(Status="Available", InstanceId="")
+            if d.get("DeleteWithInstance", True):  # the real service deletes such a disk with the instance
+                del st["disk"][did]
+            else:
+                d.update(Status="Available", InstanceId="")
     for e in st["eip"].values():
         if e.get("InstanceId") == p["InstanceId"]:
             e.update(Status="Available", InstanceId="")
@@ -128,8 +133,11 @@ def unassociate_eip(st, p):
 
 
 def authorize_sg(st, p):
-    get(st, "sg", p["SecurityGroupId"]).setdefault("Rules", []).append(
-        {k: p.get(k) for k in ("IpProtocol", "PortRange", "SourceCidrIp")})
+    rule = {k: p.get(k) for k in ("IpProtocol", "PortRange", "SourceCidrIp")}
+    rules = get(st, "sg", p["SecurityGroupId"]).setdefault("Rules", [])
+    if rule in rules:
+        raise Fail("InvalidPermission.Duplicate")
+    rules.append(rule)
     return {}
 
 
@@ -191,6 +199,29 @@ def main(argv):
     json.dump(st, open(path, "w"))
     print(json.dumps({"RequestId": "fake", **out}))
     return 0
+
+
+def make_api(tmpdir, faults=None):
+    """An Aliyun wrapper backed by this fake; state lives in <tmpdir>/s.json (api.state() reads it)."""
+    import subprocess
+    from rustptt_guard import cloud
+    path = os.path.join(tmpdir, "s.json")
+    env = dict(os.environ, FAKE_ALIYUN_STATE=path)
+    if faults:
+        env["FAKE_ALIYUN_FAULTS"] = json.dumps(faults)
+
+    def runner(argv, **kw):
+        return subprocess.run([sys.executable, os.path.abspath(__file__)] + argv[1:], **kw)
+
+    api = cloud.Aliyun("cn-x", env, runner=runner)
+
+    def state():
+        if not os.path.exists(path):
+            return {}
+        with open(path) as f:
+            return json.load(f)
+    api.state = state
+    return api
 
 
 if __name__ == "__main__":
