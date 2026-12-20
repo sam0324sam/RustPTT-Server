@@ -161,6 +161,8 @@ class SlowLink:
             return CompletedProcess(argv, 0, "", "")
         if "curl " in cmd:  # the presigned URL arrives on stdin only
             self.curl_argv.append(argv)
+            if " -T " not in cmd and "--create-dirs" not in cmd:  # a fresh server has no cache directory yet
+                return CompletedProcess(argv, 23, "", "")
             m = re.search(r'url = "fake://(\w+)/(.+)"', kw["input"])
             method, key = m.group(1), m.group(2)
             if method == "GET":

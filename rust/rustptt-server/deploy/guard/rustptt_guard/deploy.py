@@ -65,11 +65,12 @@ def ssh_opts(cfg, data_dir) -> list:
     """The guard's ssh/scp options for a site: its deploy key, and only the host key it put there."""
     site = Path(data_dir) / cfg.name
     # One shared connection per server: a fresh ssh to a mainland VPS costs ~3 s of handshakes and a deploy makes
-    # about twenty. It lingers 30 s after the last use, and a dead link is noticed in ~15 s instead of hanging.
+    # about twenty. It lingers 30 s after the last use. A dead link is noticed in about a minute: the border link
+    # stalls for many seconds at a time, and a shorter limit cut a slow upload every 128 KB.
     return ["-i", str(site / "deploy_ed25519_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={site / 'known_hosts'}",
             "-o", "ConnectTimeout=10", "-o", "ControlMaster=auto", "-o", f"ControlPath={site / 'ssh-%C'}",
-            "-o", "ControlPersist=30", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+            "-o", "ControlPersist=30", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 
 
 def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S, attempts=PUSH_ATTEMPTS,
@@ -106,7 +107,7 @@ def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S
                 log.info("deploy: %s uploaded to the COS cache in %.0f s", local.name, time.time() - started)
         except CloudError as e:
             log.info("deploy: %s not uploaded to the COS cache: %s", local.name, e.code)
-        rc = curl("GET", f"-o {q}.part && mv -f {q}.part {q} || {{ rm -f {q}.part; exit 1; }}")
+        rc = curl("GET", f"--create-dirs -o {q}.part && mv -f {q}.part {q} || {{ rm -f {q}.part; exit 1; }}")
         if rc == 0 and there():
             log.info("deploy: %s pulled from the COS cache (%d bytes)", local.name, len(data))
             return
