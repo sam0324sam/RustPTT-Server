@@ -1,19 +1,72 @@
-# RustPTT-Server — RustPTT 對講機專用的純 Rust 語音伺服器
+# RustPTT-Server — RustPTT 對講機的語音伺服器
 
-**RustPTT-Server** 是 Android 對講機客戶端 **[RustPTT](https://github.com/sam0324sam/RustPTT)** 專用的語音伺服器。
-它以純 Rust 重寫，只實作 RustPTT 用到的 Mumble 1.2 協定子集（TLS 控制通道、OCB2 加密 UDP 語音、UDP 不通時改走 TCP），
-另外加上伺服器端 AI 降噪（[DPDFNet](https://github.com/ceva-ip/DPDFNet)）、4G 省電用的探測連線、
-經由心跳回報的定位、透過語音連線發送的 APK 更新，以及遠端收集日誌。
-它是一個單一執行檔，設計目標是 1 vCPU / 512 MB 的小型 VPS。
+**RustPTT-Server** 是 Android 對講機 App **[RustPTT](https://github.com/sam0324sam/RustPTT)** 的伺服器。
+在一台小雲端主機（1 核心、512 MB 就夠）上跑一個執行檔，你的對講機和手機就能在同一個頻道按鍵通話。
+伺服器會先把每個人的聲音降噪、音量拉平再轉給其他人，也負責對講機的定位、APK 更新與日誌收集。
 
-程式碼在 [`rust/rustptt-server`](rust/rustptt-server)（降噪函式庫在 [`rust/rustptt-denoise`](rust/rustptt-denoise)）。
-這個儲存庫其餘部分是上游 [Mumble](https://github.com/mumble-voip/mumble) 的 C++ 原始碼，以及早期把降噪加進 `mumble-server`
-的 C++ 衍生版（`src/murmur`、`deploy/rustptt`、映像檔 `ghcr.io/sam0324sam/rustptt-server`）。它們只留作參考，已經不是部署中的產品；
-協定定義 [`src/Mumble.proto`](src/Mumble.proto) 仍由 Rust 伺服器編譯時使用。
+> 📥 下載：[Releases](https://github.com/sam0324sam/RustPTT-Server/releases)（Linux、Windows、Docker）
 
 ---
 
-## 與原版 Mumble Server 的差別
+## 解決什麼問題
+
+| 痛點 | RustPTT-Server 的做法 |
+| :--- | :--- |
+| 風大、雪地、車上**聽不清楚** | 伺服器用 AI 模型（DPDFNet）濾掉風聲與雜音，再把音量拉平，所有人聽到的都是同一份乾淨的聲音。對講機不用自己跑模型，不發燙也不耗電 |
+| 商用 PoC 對講機**要月費、被平台綁住** | 自己架：一個執行檔，不需要資料庫。最小規格的搶佔式雲端主機每小時約 0.002 美元（2026-12 阿里雲張家口實測，價格會浮動） |
+| 便宜的搶佔式主機**會被回收** | 放在 NAS 上的看守程式 [rustptt-guard](rust/rustptt-server/deploy/guard/README.md) 發現主機不見就自動重建，綁回原本的 IP、還原同一個伺服器身分。實測從主機被刪到伺服器恢復約 4.5 分鐘，對講機自己連回來，不用改任何設定 |
+| 4G 待機**很耗電** | 閒置逾時預設 600 秒，並提供「探測連線」讓對講機自己測出電信能撐多久的心跳（實測可拉長到 285 秒），4G 數據機少被喚醒 |
+| 出國、到**中國大陸**用當地 SIM | 可以架在阿里雲、騰訊雲的大陸區域。連不到 GitHub 時有離線安裝包；看守程式會用雲端內網快取，重建時不必走跨境網路 |
+| **管理**要開電腦很麻煩 | 用手機的 RustPTT App 以管理員登入，就能新增／刪除頻道、把人移到別的頻道、在地圖上看所有人的位置、要某台對講機上傳日誌 |
+
+## 適合誰、什麼情況
+
+**適合**
+
+* 幾個人到幾十人的小團隊：滑雪、登山、露營、自駕車隊、活動工作人員、社區巡守、家人朋友出遊。
+* 用 RustPTT 對講機（例如 Anysecu G393）或裝了 RustPTT 的 Android 手機的人。
+* 想自己掌握資料的人：定位、日誌都只存在你自己的主機上。
+
+**不適合**
+
+* 需要像電話一樣多人同時說話（全雙工）：RustPTT 是一次一個人說話的對講機。
+* 需要帳號註冊、權限群組、通話錄音存證的大型組織。
+* 其他語音 App：這個伺服器只為 RustPTT 設計，也只用 RustPTT 測試。
+
+## 三步開始
+
+1. 準備一台 Linux 主機（1 vCPU／512 MB 以上，雲端 VPS 或家裡的電腦都可以），開放 **TCP 與 UDP 64738**。
+2. 從 [Releases](https://github.com/sam0324sam/RustPTT-Server/releases) 下載安裝包，執行 `./install.sh --server-password <你的密碼>`（見〈[安裝](#安裝)〉；也可以用 Windows 或 Docker）。
+3. 在對講機或手機的 RustPTT 新增伺服器：填主機位址、埠 64738、你的名字與伺服器密碼，就能通話。
+
+要用手機管理：啟動時設定 `MUMBLE_SUPERUSER_PASSWORD`，手機以使用者名稱 `SuperUser` 和這個密碼登入。
+管理員帳號只放在管理者自己的手機上，不要設定到隊員的對講機。
+
+想用搶佔式主機省錢、被回收後自動重建：見 [`deploy/guard/README.md`](rust/rustptt-server/deploy/guard/README.md)。
+
+## 功能一覽
+
+* **AI 降噪**：每位發話者分開處理，延遲約 20 ms；CPU 跟不上時自動改為不降噪，聲音不會中斷。
+* **像商用對講機一樣簡單**：不用註冊帳號，只要名字和伺服器密碼；同名的新登入會踢掉舊連線，被踢的一方不會一直重連。
+* **4G 省電**：600 秒閒置逾時、探測連線、對講機待機走 TCP，一說話就自動切回 UDP。
+* **定位**：對講機把定位點附在心跳裡上傳；手機打開地圖時即時收到所有人的位置，也能一鍵要大家立刻回報。
+* **APK 更新（OTA）**：透過同一條連線發送新版 App，可續傳、會驗證 sha256；CI 可以自動推送新版到伺服器。
+* **遠端日誌**：對講機當機或手動回報時上傳日誌；管理者也可以遠端要求某台上傳。
+* **自動恢復**：程式當掉或卡死會在幾秒內自己重新啟動；每天自動備份伺服器身分與頻道。
+* **安全**：TLS 加密控制通道、加密語音、登入失敗自動封鎖 IP、Linux 安裝附防火牆。
+
+---
+
+## 運作細節
+
+以下是給要部署、除錯或改程式的人看的細節。
+
+程式碼在 [`rust/rustptt-server`](rust/rustptt-server)（降噪函式庫在 [`rust/rustptt-denoise`](rust/rustptt-denoise)）。
+它以純 Rust 重寫，衍生自 [Mumble](https://github.com/mumble-voip/mumble)，只實作 RustPTT 用到的部分：TLS 控制通道、OCB2 加密 UDP 語音、UDP 不通時改走 TCP。
+儲存庫其餘部分是上游 Mumble 的 C++ 原始碼與早期的 C++ 衍生版（`src/murmur`、`deploy/rustptt`），只留作參考，不再部署；
+協定定義 [`src/Mumble.proto`](src/Mumble.proto) 仍由 Rust 伺服器編譯時使用。
+
+### 和原版 Mumble Server 的差別
 
 | 項目 | 原版 Mumble Server（`mumble-server`／Murmur） | RustPTT-Server |
 | :--- | :--- | :--- |
@@ -34,28 +87,13 @@
 | 日誌 | — | 對講機可上傳日誌，管理者可遠端要求某台上傳 |
 | 設定 | `mumble-server.ini`，Docker 版用 `MUMBLE_CONFIG_*` | **只用環境變數**，沿用 `MUMBLE_CONFIG_*` 名稱的子集（見〈設定〉） |
 
-### 一般 Mumble 用戶端能用什麼
-
-桌面版或其他 Mumble 用戶端（1.2.4 以上，支援 Opus）可以連上，但只有基本對講功能：
-
-| 可以 | 不行（伺服器忽略或沒有實作） |
-| :--- | :--- |
-| 連線（自簽憑證，第一次會提示）、伺服器密碼 | 註冊帳號、用憑證辨識身分 |
-| 看頻道與線上使用者、切換頻道 | ACL／群組編輯、封鎖名單、管理員靜音／拒聽／踢人 |
-| 在目前頻道按講、自我靜音／拒聽、回音測試（loopback） | 悄悄話／喊話（Whisper／Shout、VoiceTarget）、頻道監聽、優先發言 |
-| 傳文字給使用者或頻道（最長 5000 字，不能傳圖片） | 傳文字給「頻道及子頻道」（tree）、使用者頭像與備註、使用者統計資訊 |
-| 以 `SuperUser` 登入：建立／刪除頻道、移動他人 | 頻道改名、搬移、說明、連結、暫時頻道 |
-| 伺服器清單的 UDP Ping（人數、上限） | CELT／Speex、外掛資料、Context action、錄音旗標 |
-
-位置音訊資料（positional audio）會原樣轉發，伺服器不解讀。定位、OTA、日誌這些擴充只對宣告自己是 RustPTT 的用戶端生效。
-
 ### RustPTT 協定擴充
 
-都加在 [`src/Mumble.proto`](src/Mumble.proto)，一般用戶端不會送出也會忽略：
+都加在 [`src/Mumble.proto`](src/Mumble.proto)：
 
 | 位置 | 欄位／訊息 | 用途 |
 | :--- | :--- | :--- |
-| `Authenticate` 欄位 100 | `rustptt_role` | 0 = 一般用戶端、1 = 對講機、2 = 手機 |
+| `Authenticate` 欄位 100 | `rustptt_role` | 1 = 對講機、2 = 手機（0 = 未指定，定位／OTA／日誌不開放） |
 | `Ping` 欄位 100、101 | `rustptt_probe`、`rustptt_timeout_s` | 探測連線；伺服器回覆附上 `timeout` 秒數 |
 | `Ping` 欄位 102–104 | `rustptt_fixes`、`rustptt_health`、`rustptt_fix_ack` | 心跳帶定位點與裝置狀態；回覆帶已收下的最大序號 |
 | TCP 訊息類型 100 | `RustpttLocation` | `SUBSCRIBE`／`UNSUBSCRIBE`／`LOCATE_NOW`（手機）、`SNAPSHOT`／`UPDATE`／`REPORT_NOW`（伺服器） |
