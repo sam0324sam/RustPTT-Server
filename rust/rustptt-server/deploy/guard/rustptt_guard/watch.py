@@ -4,7 +4,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, deploy, provision, store
+from . import config, deploy, ota_mirror, provision, store
 from .cloud import Aliyun, AuthError, CloudError, Throttled, Transient, cloud_env
 from .notify import Notifier
 
@@ -73,6 +73,7 @@ def _reconcile(cloud, cfg, st, notifier, data_dir, clock, sleep, run, http_get, 
         if status not in ("Running", "Stopped"):  # Pending, Starting, Stopping...: let it settle
             return "wait"
         if status == "Running" and st.instance_id == st.deployed_instance_id:
+            ota_mirror.mirror_quietly(cfg, st, data_dir, run=run, clock=clock)
             return "ok"
         if not st.eip_id or not st.eip_ip:  # state lost: the tags find everything again
             provision.ensure_base(cloud, cfg, st, sleep=sleep)
@@ -123,8 +124,9 @@ def _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, p
     took = f", 耗時 {int(clock() - st.rebuild_started)} 秒" if st.rebuild_started else ""
     st.rebuild_started = 0.0
     save()
+    apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run)
     notifier.send(f"rebuilt-{cfg.name}", f"RustPTT {cfg.name} 重建成功: {st.eip_ip}, {st.instance_type} "
-                  f"({st.billing}){took}", dedupe_s=0)
+                  f"({st.billing}){took}" + (f"，APK 已補回 {apk}" if apk else ""), dedupe_s=0)
     return "deployed"
 
 

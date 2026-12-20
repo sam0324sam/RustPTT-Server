@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, deploy, provision, store, watch
+from . import config, deploy, ota_mirror, provision, store, watch
 from .cloud import Aliyun, CloudError, cloud_env
 from .deploy import wait_ping
 from .notify import Notifier
@@ -63,8 +63,9 @@ def _up(cfg, secrets, data_dir, cloud, notifier, run, http_get, ping, sleep):
         raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
     st.deployed_instance_id, st.create_nonce = st.instance_id, ""  # the next rebuild gets a fresh ClientToken
     save()
+    apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run)
     notifier.send("up-done", f"RustPTT {cfg.name} 建置完成: {st.eip_ip}, {st.instance_type} ({st.billing}), "
-                  f"{int(time.time() - started)} 秒", dedupe_s=0)
+                  f"{int(time.time() - started)} 秒" + (f"，APK 已補回 {apk}" if apk else ""), dedupe_s=0)
 
 
 def redeploy(cfg, secrets, data_dir, *, run=subprocess.run, http_get=deploy.http_get, ping=deploy.udp_ping,

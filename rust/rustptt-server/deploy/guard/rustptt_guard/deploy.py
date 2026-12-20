@@ -56,11 +56,17 @@ def fetch_bundle(version, arch, cache_dir, http_get=http_get) -> Path:
     return path
 
 
-def install(cfg, st, data_dir, bundle, password, *, import_seed, run=subprocess.run, sleep=time.sleep):
+def ssh_opts(cfg, data_dir) -> list:
+    """The guard's ssh/scp options for a site: its deploy key, and only the host key it put there."""
     site = Path(data_dir) / cfg.name
-    opts = ["-i", str(site / "deploy_ed25519_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+    return ["-i", str(site / "deploy_ed25519_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={site / 'known_hosts'}",
             "-o", "ConnectTimeout=10"]
+
+
+def install(cfg, st, data_dir, bundle, password, *, import_seed, run=subprocess.run, sleep=time.sleep):
+    site = Path(data_dir) / cfg.name
+    opts = ssh_opts(cfg, data_dir)
     target = f"{cfg.ssh_user}@{st.eip_ip}"
     bundle = Path(bundle)
     name = bundle.name[:-len(".tar.gz")]

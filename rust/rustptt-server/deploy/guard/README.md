@@ -96,6 +96,7 @@ docker compose run --rm rustptt-guard resume japan  # 恢復看守
   （該映像下架時才重新查一次）。
 - 容器有 healthcheck：`data/heartbeat` 3 分鐘內沒更新就是 unhealthy（啟動後 5 分鐘內不算，因為第一輪可能卡在長時間部署）。單輪超過 3 分鐘（重建或 `redeploy`）也可能短暫顯示 unhealthy，不影響運作，也不會觸發重啟。
 - 阿里雲 API 暫時出錯、被限流時，那一輪不做任何動作（只有「明確回報沒有實例」才算實例不見）。
+- OTA 的 APK 會自動備份：伺服器正常時，看守每 10 分鐘看一次 VPS 上的 `latest.json`，版本變了就把 APK 存到 `data/japan/ota/`（核對 sha256）。重建或 `up` 裝完伺服器後，若 VPS 上還沒有 APK，就把這份放回去，通知會寫「APK 已補回 …」。已經有 APK 的伺服器（例如 CI 剛推過）不會被覆蓋。
 
 ## 5. 旅程結束：先 `pause` 再釋放資源
 
