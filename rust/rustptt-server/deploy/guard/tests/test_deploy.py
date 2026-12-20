@@ -140,6 +140,68 @@ class DeployTest(unittest.TestCase):
         self.assertFalse(deploy.udp_ping("127.0.0.1", port, timeout=0.3))
 
 
+class SlowLink:
+    """ssh to a server over a link that carries at most `per_try` bytes before the transfer is cut."""
+    def __init__(self, per_try, corrupt=False):
+        self.per_try, self.corrupt, self.file, self.sent = per_try, corrupt, b"", []
+
+    def __call__(self, argv, **kw):
+        import re
+        import subprocess
+        cmd = argv[-1]
+        m = re.match(r"echo (\w+)' '", cmd)
+        if m:
+            return CompletedProcess(argv, 0 if hashlib.sha256(self.file).hexdigest() == m.group(1) else 1, "", "")
+        if "stat -c %s" in cmd:
+            return CompletedProcess(argv, 0, f"{len(self.file)}\n", "")
+        if cmd.startswith("rm -f"):
+            self.file = b""
+            return CompletedProcess(argv, 0, "", "")
+        if cmd.startswith("cat >> "):
+            data = kw["input"]
+            self.sent.append(len(data))
+            got = data[:self.per_try]
+            self.file += (b"X" * len(got)) if self.corrupt else got
+            if len(got) < len(data):
+                raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+            return CompletedProcess(argv, 0, b"", b"")
+        return CompletedProcess(argv, 0, "", "")
+
+
+class PushResumableTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.f = Path(self.tmp.name) / "b.tar.gz"
+        self.f.write_bytes(bytes(range(256)) * 40)  # 10240 bytes
+
+    def test_a_cut_transfer_resumes_where_it_stopped(self):
+        link = SlowLink(per_try=3000)
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", attempts=8)
+        self.assertEqual(link.file, self.f.read_bytes())
+        self.assertEqual(link.sent, [10240, 7240, 4240, 1240])  # each try sends only what is missing
+
+    def test_already_there_sends_nothing(self):
+        link = SlowLink(per_try=10**6)
+        link.file = self.f.read_bytes()
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz")
+        self.assertEqual(link.sent, [])
+
+    def test_too_slow_gives_up_but_keeps_what_arrived(self):
+        link = SlowLink(per_try=1000)
+        with self.assertRaises(deploy.DeployError):
+            deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", attempts=3)
+        self.assertEqual(len(link.file), 3000)  # the next call starts from here
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", attempts=8)
+        self.assertEqual(link.file, self.f.read_bytes())
+
+    def test_a_full_but_wrong_file_is_sent_again(self):
+        link = SlowLink(per_try=10**6)
+        link.file = b"Y" * 10240
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz")
+        self.assertEqual(link.file, self.f.read_bytes())
+
+
 class UpTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

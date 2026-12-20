@@ -1,5 +1,7 @@
 import hashlib
 import json
+import re
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +46,23 @@ class Remote:
             Path(dst).write_bytes(self.files[path])
             return ok()
         cmd = argv[-1]
+        # deploy.push_resumable: hash check, size, append from stdin; restore copies the cached apk
+        m = re.match(r"echo (\w+)' '(\S+) \| sha256sum -c", cmd)
+        if m:
+            path = shlex.split(m.group(2))[0]
+            good = path in self.files and hashlib.sha256(self.files[path]).hexdigest() == m.group(1)
+            return CompletedProcess(argv, 0 if good else 1, "", "")
+        if "stat -c %s " in cmd:
+            path = shlex.split(cmd.split("stat -c %s ", 1)[1])[0]
+            return ok(str(len(self.files.get(path, b""))))
+        if cmd.startswith("cat >> "):
+            path = shlex.split(cmd[len("cat >> "):])[0]
+            self.files[path] = self.files.get(path, b"") + kw["input"]
+            return ok()
+        m = re.search(r"&& cp (\S+) (\S+)$", cmd)
+        if m:
+            self.files[m.group(2)] = self.files[m.group(1)]
+            return ok()
         if cmd.startswith("cat "):
             path = cmd.split()[1]
             return ok(self.files[path].decode()) if path in self.files else CompletedProcess(argv, 1, "", "")

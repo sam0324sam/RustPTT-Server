@@ -109,13 +109,17 @@ def restore(cfg, st, data_dir, *, run=subprocess.run) -> str:
         return "present"
     if r.returncode != 0:
         raise RuntimeError(f"OTA check failed (rc={r.returncode})")
-    steps = [ssh(f"rm -rf {UPLOAD} && mkdir -m 700 {UPLOAD}"),
-             scp(str(apk), str(js), f"{target}:{UPLOAD}/")]
+    # the apk (7 MB) goes up resumably, like the server bundle: the link to a mainland VPS can be very slow
+    from . import deploy
+    cached = f"{deploy.CACHE}/apk-{m['sha256']}.apk"
+    deploy.push_resumable(run, deploy.ssh_opts(cfg, data_dir), target, apk, cached)
+    steps = [ssh(f"rm -rf {UPLOAD} && mkdir -m 700 {UPLOAD} && cp {q(cached)} {UPLOAD}/latest.apk"),
+             scp(str(js), f"{target}:{UPLOAD}/")]
     # apk first, json last, each renamed into place: the server never sees a json without its apk
     put = " && ".join(f"install -o rustptt-ota -g rustptt-ota -m 0644 {UPLOAD}/{n} {q(REMOTE_DIR + '/.' + n)} "
                       f"&& mv -f {q(REMOTE_DIR + '/.' + n)} {q(REMOTE_DIR + '/' + n)}"
                       for n in ("latest.apk", "latest.json"))
-    steps.append(ssh(f"{put} && rm -rf {UPLOAD}"))
+    steps.append(ssh(f"{put} && rm -rf {UPLOAD} {q(cached)}"))
     for s in steps:
         if s.returncode != 0:
             raise RuntimeError(f"OTA restore failed (rc={s.returncode}): {(s.stderr or '')[-200:]}")
