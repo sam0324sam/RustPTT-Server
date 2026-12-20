@@ -183,8 +183,9 @@ class UpTest(unittest.TestCase):
         st = store.load(self.data, "s1")
         self.assertEqual(st.deployed_instance_id, st.instance_id)
         self.assertNotEqual(st.instance_id, "")
-        self.assertEqual(len(self.sent), 2)
-        self.assertIn("203.0.113", self.sent[0][1])
+        done = [m for m in self.sent if m[0] == "up-done"]  # one per `up`; the others are step progress
+        self.assertEqual(len(done), 2)
+        self.assertIn("對講機連線位址：203.0.113", done[0][1])
         self.assertEqual(self.runs.calls[0][0][0], "ssh")
 
     def test_up_create_carries_a_client_token(self):

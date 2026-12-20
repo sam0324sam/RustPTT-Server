@@ -1,9 +1,10 @@
 import base64
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
-from rustptt_guard import cloud, notify, provision_tencent as pt, providers, store, watch
+from rustptt_guard import cli, cloud, notify, provision_tencent as pt, providers, store, watch
 from rustptt_guard.config import ConfigError, Secrets, SiteConfig, TENCENT_DEFAULTS
 from fake_tencent import FakeTencent
 from test_watch import RELEASE, Runs
@@ -263,7 +264,9 @@ class WatchTencentTest(unittest.TestCase):
         self.assertEqual(self.st.eip_ip, ip)
         self.assertEqual(self.api.eips[self.st.eip_id]["InstanceId"], self.st.instance_id)
         self.assertEqual(len(self.runs.installs()), 1)
-        self.assertTrue(any("重建成功" in t and ip in t for t in self.sent))
+        self.assertTrue(any("重建成功" in t and f"對講機連線位址：{ip}:64738" in t for t in self.sent))
+        self.assertEqual([m.group(1) for t in self.sent for m in [re.search(r"重建 (\d/\d)", t)] if m],
+                         ["1/3", "2/3", "3/3"])
 
     def test_auth_error_names_tencent(self):
         api = FakeTencent({"errors": {"DescribeInstances": "AuthFailure.SecretIdNotFound"}})
@@ -280,6 +283,46 @@ class WatchTencentTest(unittest.TestCase):
         self.assertEqual(self.step(), "deployed")
         self.assertEqual(self.st.eip_ip, ip)
         self.assertEqual(len(self.api.eips), 1)
+
+
+class UpTencentTest(unittest.TestCase):
+    """`up` on Tencent, reporting every step on Telegram; the last message is the radios' address."""
+    PW = "S3cret-PW-123"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name) / "data"
+        (self.data / "bj").mkdir(parents=True)
+        (self.data / "bj" / "state-seed.json").write_text("{}")
+        self.sent = []
+        self.notifier = notify.Notifier("tok", "chat", self.data, post=lambda url, d: self.sent.append(d["text"]))
+
+    def up(self, api):
+        cli.up(tcfg(), Secrets(server_password=self.PW), self.data, api, self.notifier, run=Runs(),
+               http_get=RELEASE.__getitem__, ping=lambda h, p: True, sleep=noop)
+
+    def test_every_step_is_reported_and_the_last_has_the_address(self):
+        api = FakeTencent()
+        self.up(api)
+        st = store.load(self.data, "bj")
+        steps = [m.group(1) for t in self.sent for m in [re.search(r"建置 (\d/\d)", t)] if m]
+        self.assertEqual(steps, ["1/5", "2/5", "3/5", "4/5", "5/5"])
+        self.assertIn("騰訊雲 ap-beijing / ap-beijing-6", self.sent[0])
+        self.assertIn(st.eip_ip, self.sent[1])
+        self.assertIn(st.instance_id, self.sent[2])
+        self.assertIn(f"對講機連線位址：{st.eip_ip}:64738", self.sent[-1])
+        self.assertEqual(st.deployed_instance_id, st.instance_id)
+        for t in self.sent:
+            self.assertNotIn(self.PW, t)
+
+    def test_a_failure_is_reported_with_its_step(self):
+        api = FakeTencent({"errors": {"RunInstances": "InternalError"}})
+        with self.assertRaises(cloud.Transient):
+            self.up(api)
+        self.assertIn("建置失敗（第 2/5 步）", self.sent[-1])
+        self.assertIn("InternalError", self.sent[-1])
+        self.assertFalse(any("完成" in t for t in self.sent))
 
 
 if __name__ == "__main__":

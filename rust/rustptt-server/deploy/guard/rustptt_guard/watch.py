@@ -106,9 +106,12 @@ def _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save):
     # whatever happens to this call (timeout, crash), the next attempt must be re-earned by two fresh empty
     # answers, and a repeated call carries the same ClientToken so the service returns the instance it made
     st.missing_streak = 0
+    notifier.send(f"rebuild-start-{cfg.name}", f"RustPTT {cfg.name} 重建 1/3：確定不見了，開新機器中（固定 IP {st.eip_ip} 不變）")
     provision.create_with_token(cloud, cfg, st, keys, save)
     if st.billing == "payg":
         notifier.send(f"payg-{cfg.name}", f"RustPTT {cfg.name} 搶佔式都開不成（無庫存或不支援），改開按量付費 {st.instance_type}")
+    notifier.send(f"rebuild-created-{st.instance_id}", f"RustPTT {cfg.name} 重建 2/3：機器已開 {st.instance_id}，"
+                  f"{st.instance_type}（{st.billing}），接著綁 IP、安裝伺服器", dedupe_s=0)
     return "created"
 
 
@@ -125,8 +128,9 @@ def _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, p
     st.rebuild_started = 0.0
     save()
     apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run)
-    notifier.send(f"rebuilt-{cfg.name}", f"RustPTT {cfg.name} 重建成功: {st.eip_ip}, {st.instance_type} "
-                  f"({st.billing}){took}" + (f"，APK 已補回 {apk}" if apk else ""), dedupe_s=0)
+    notifier.send(f"rebuilt-{cfg.name}", f"RustPTT {cfg.name} 重建 3/3 重建成功 ✅\n"
+                  f"對講機連線位址：{st.eip_ip}:{cfg.port}\n{st.instance_type} ({st.billing}){took}"
+                  + (f"\nAPK 已補回 {apk}" if apk else ""), dedupe_s=0)
     return "deployed"
 
 
