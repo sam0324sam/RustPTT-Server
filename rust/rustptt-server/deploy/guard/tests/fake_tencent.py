@@ -12,13 +12,13 @@ import json
 from rustptt_guard import tencent
 
 IMAGES = [
-    {"ImageId": "img-deb12", "ImageName": "Debian Server 12.8 64位", "CreatedTime": "2025-01-01T00:00:00Z",
+    {"ImageId": "img-deb12", "ImageName": "Debian 12.8 64bit", "CreatedTime": "2025-01-01T00:00:00Z",
      "Architecture": "x86_64", "ImageState": "NORMAL"},
-    {"ImageId": "img-deb13a", "ImageName": "Debian Server 13.1 64位", "CreatedTime": "2026-09-01T00:00:00Z",
+    {"ImageId": "img-deb13a", "ImageName": "Debian 13.1 64bit", "CreatedTime": "2026-09-01T00:00:00Z",
      "Architecture": "x86_64", "ImageState": "NORMAL"},
-    {"ImageId": "img-deb13arm", "ImageName": "Debian Server 13.2 64位 ARM", "CreatedTime": "2026-11-01T00:00:00Z",
+    {"ImageId": "img-deb13arm", "ImageName": "Debian 13.2 64bit ARM", "CreatedTime": "2026-11-01T00:00:00Z",
      "Architecture": "arm", "ImageState": "NORMAL"},
-    {"ImageId": "img-ubuntu", "ImageName": "Ubuntu Server 24.04 LTS 64位", "CreatedTime": "2026-10-01T00:00:00Z",
+    {"ImageId": "img-ubuntu", "ImageName": "Ubuntu Server 24.04 LTS 64bit", "CreatedTime": "2026-10-01T00:00:00Z",
      "Architecture": "x86_64", "ImageState": "NORMAL"},
 ]
 

@@ -42,7 +42,7 @@ def ensure_base(cloud, cfg, st, sleep=time.sleep) -> None:
     st.vpc_id = vpc["VpcId"] if vpc else cloud.call(
         "vpc", "CreateVpc", VpcName=name, CidrBlock="172.16.0.0/16", Tags=tags(cfg))["Vpc"]["VpcId"]
     subnets = cloud.call("vpc", "DescribeSubnets", Filters=[{"Name": "vpc-id", "Values": [st.vpc_id]}],
-                         Limit=100).get("SubnetSet") or []
+                         Limit="100").get("SubnetSet") or []  # a String in this API
     here = [s for s in subnets if s.get("Zone") == cfg.zone]
     if here:
         st.vswitch_id = here[0]["SubnetId"]
@@ -60,7 +60,7 @@ def ensure_base(cloud, cfg, st, sleep=time.sleep) -> None:
                for p, port in (("TCP", cfg.port), ("UDP", cfg.port), ("TCP", 22))]
     cloud.call("vpc", "ModifySecurityGroupPolicies", SecurityGroupId=st.sg_id, SecurityGroupPolicySet={
         "Ingress": ingress,
-        "Egress": [{"Protocol": "ALL", "Port": "ALL", "CidrBlock": "0.0.0.0/0", "Action": "ACCEPT"}]})
+        "Egress": [{"Protocol": "ALL", "CidrBlock": "0.0.0.0/0", "Action": "ACCEPT"}]})  # Port only with TCP/UDP
     eip = _first(cloud.call("vpc", "DescribeAddresses", Filters=tag_filter(cfg)), "AddressSet")
     if eip:
         st.eip_id = eip["AddressId"]
@@ -76,8 +76,10 @@ def _address(cloud, st):
 
 
 def keypair_name(cfg):
-    """Tencent key names allow letters, digits and underscores only, at most 25 characters."""
-    return re.sub(r"[^A-Za-z0-9_]", "_", f"rustptt_{cfg.name}")[:25]
+    """Tencent key names allow letters, digits and underscores only, at most 25 characters. A longer name is cut
+    and given a hash of the full one, so two long site names never share a key pair."""
+    name = re.sub(r"[^A-Za-z0-9_]", "_", f"rustptt_{cfg.name}")
+    return name if len(name) <= 25 else f"{name[:18]}_{hashlib.sha1(cfg.name.encode()).hexdigest()[:6]}"
 
 
 def _keypair_id(cloud, cfg):
@@ -94,7 +96,7 @@ def ensure_keypair(cloud, cfg, keys: Keys) -> None:
 def _norm(inst) -> dict:
     return {"InstanceId": inst["InstanceId"],
             "Status": _STATUS.get(inst.get("InstanceState", ""), inst.get("InstanceState", "")),
-            "CreationTime": inst.get("CreatedTime", ""), "InstanceType": inst.get("InstanceType", ""),
+            "CreationTime": inst.get("CreatedTime") or "", "InstanceType": inst.get("InstanceType") or "",
             "SpotStrategy": "SpotAsPriceGo" if inst.get("InstanceChargeType") == "SPOTPAID" else "NoSpot"}
 
 
@@ -112,8 +114,17 @@ def adopt_instance(cloud, cfg, st) -> bool:
     return bool(items)
 
 
+_ARCH = {"aarch64": "arm"}  # Tencent's name for it
+
+
+def _version(name):
+    """'Debian 13.7 64bit' -> (13, 7, 64): orders public images, whose CreatedTime the API leaves null."""
+    return tuple(int(n) for n in re.findall(r"\d+", name or ""))
+
+
 def find_image(cloud, cfg) -> str:
-    """Newest public image whose name matches cfg.image_name_pattern, for cfg.arch."""
+    """Newest public image whose name matches cfg.image_name_pattern, for cfg.arch: by CreatedTime when the API
+    gives one, else by the version numbers in the name."""
     found, offset = [], 0
     while True:
         r = cloud.call("cvm", "DescribeImages", Filters=[{"Name": "image-type", "Values": ["PUBLIC_IMAGE"]}],
@@ -123,12 +134,13 @@ def find_image(cloud, cfg) -> str:
         offset += len(page)
         if not page or offset >= r.get("TotalCount", 0):
             break
-    ok = [i for i in found if i.get("Architecture", cfg.arch) == cfg.arch and i.get("ImageState", "NORMAL") == "NORMAL"
+    arch = _ARCH.get(cfg.arch, cfg.arch)
+    ok = [i for i in found if i.get("Architecture", arch) == arch and i.get("ImageState", "NORMAL") == "NORMAL"
           and (fnmatch.fnmatchcase(i.get("ImageName", ""), cfg.image_name_pattern)
                or fnmatch.fnmatchcase(i.get("ImageId", ""), cfg.image_name_pattern))]
     if not ok:
         raise CloudError("NoImage", cfg.image_name_pattern)
-    return max(ok, key=lambda i: i.get("CreatedTime", ""))["ImageId"]
+    return max(ok, key=lambda i: (i.get("CreatedTime") or "", _version(i.get("ImageName")), i["ImageId"]))["ImageId"]
 
 
 def ensure_image(cloud, cfg, st, fresh=False) -> str:

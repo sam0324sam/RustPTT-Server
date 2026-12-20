@@ -34,9 +34,10 @@ PROVIDERS = ("aliyun", "tencent")
 # Tencent Cloud defaults (a value in the site config still wins). Beijing's smallest spot size is 2C2G;
 # the types are tried in order, so one not sold in the zone just moves on to the next.
 TENCENT_DEFAULTS = {
-    "spot_types": "SA5.MEDIUM2 SA3.MEDIUM2 S5.MEDIUM2 SA2.MEDIUM2".split(),
-    "payg_types": "SA5.MEDIUM2 SA3.MEDIUM2 S5.MEDIUM2 SA2.MEDIUM2".split(),
-    "image_name_pattern": "Debian*13*",
+    # newer CPUs first (server-side denoise wants the cycles); all were on spot sale in ap-beijing-6/7 (2026-12-20)
+    "spot_types": "SA5.MEDIUM2 S6.MEDIUM2 SA9.MEDIUM2 S5.MEDIUM2 SA2.MEDIUM2".split(),
+    "payg_types": "SA5.MEDIUM2 S6.MEDIUM2 SA9.MEDIUM2 S5.MEDIUM2 SA2.MEDIUM2".split(),
+    "image_name_pattern": "Debian 13.*",  # not Debian*13*: that also matches "Debian 9.13 64bit"
     "disk_category": "CLOUD_BSSD",
     "eip_bandwidth_mbps": 100,  # user's choice 2026-12-20: pay by traffic, so the cap only bounds a runaway bill
 }

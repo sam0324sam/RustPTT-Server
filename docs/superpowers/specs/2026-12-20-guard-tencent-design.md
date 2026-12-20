@@ -23,7 +23,7 @@
 
 - 站點設定新增 `provider`，預設是 `aliyun`。設成 `tencent` 時，套用騰訊雲預設值，設定檔裡寫的值優先：
   - 機型：一串 2C2G 機型，依序嘗試。
-  - 映像名稱樣式：`Debian*13*`。
+  - 映像名稱樣式：`Debian 13.*`。不能用 `Debian*13*`，因為實測 `Debian 9.13 64bit` 也會符合；騰訊雲的 `CreatedTime` 是 null，所以依名稱裡的版本號取最新。
   - 系統碟類型：`CLOUD_BSSD`。
   - 頻寬：`eip_bandwidth_mbps = 100`。
 - 競價出價可以用 `spot_max_price` 指定。沒寫的話，用 InquiryPriceRunInstances 查該機型的按量價格當上限：只在缺貨時被收回，不會因為出價被蓋過而收回。

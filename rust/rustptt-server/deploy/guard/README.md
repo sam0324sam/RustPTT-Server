@@ -68,8 +68,8 @@ server_version = <伺服器版本>
 
 | 選項 | 預設值 | 說明 |
 |---|---|---|
-| `spot_types` / `payg_types` | `SA5.MEDIUM2 SA3.MEDIUM2 S5.MEDIUM2 SA2.MEDIUM2` | 2 核 2G，北京競價的最小規格，依序嘗試 |
-| `image_name_pattern` | `Debian*13*` | 公用映像名稱 |
+| `spot_types` / `payg_types` | `SA5.MEDIUM2 S6.MEDIUM2 SA9.MEDIUM2 S5.MEDIUM2 SA2.MEDIUM2` | 2 核 2G，新 CPU 優先（伺服器降噪要算力），依序嘗試 |
+| `image_name_pattern` | `Debian 13.*` | 公用映像名稱；騰訊雲不給映像建立時間，符合的映像依名稱裡的版本號取最新 |
 | `disk_category` | `CLOUD_BSSD` | 系統碟類型 |
 | `eip_bandwidth_mbps` | `100` | 彈性 IP 頻寬上限，按流量計費 |
 | `spot_max_price` | 不寫 | 競價出價；不寫就用該機型的按量價格，只在機房缺貨時被收回 |

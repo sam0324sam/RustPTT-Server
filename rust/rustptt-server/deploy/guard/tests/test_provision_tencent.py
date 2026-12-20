@@ -62,7 +62,9 @@ class ProvisionTencentTest(unittest.TestCase):
         pol = api.sg_policies[self.st.sg_id]
         self.assertEqual({(r["Protocol"], r["Port"]) for r in pol["Ingress"]},
                          {("TCP", "64738"), ("UDP", "64738"), ("TCP", "22")})
-        self.assertEqual(pol["Egress"], [{"Protocol": "ALL", "Port": "ALL", "CidrBlock": "0.0.0.0/0", "Action": "ACCEPT"}])
+        self.assertEqual(pol["Egress"], [{"Protocol": "ALL", "CidrBlock": "0.0.0.0/0", "Action": "ACCEPT"}])
+        for rule in pol["Ingress"] + pol["Egress"]:  # the API takes Port only together with TCP or UDP
+            self.assertEqual("Port" in rule, rule["Protocol"] in ("TCP", "UDP"))
 
     def test_moved_zone_gets_a_new_subnet_range(self):
         api = FakeTencent()
@@ -78,6 +80,8 @@ class ProvisionTencentTest(unittest.TestCase):
         long = SiteConfig(name="very-long.site-name-here", region="r", zone="z", server_version="1")
         n = pt.keypair_name(long)
         self.assertRegex(n, r"^[A-Za-z0-9_]{1,25}$")
+        other = SiteConfig(name="very-long.site-name-here2", region="r", zone="z", server_version="1")
+        self.assertNotEqual(n, pt.keypair_name(other))
 
     def test_keypair_imported_once(self):
         api = FakeTencent()
@@ -88,7 +92,7 @@ class ProvisionTencentTest(unittest.TestCase):
     def test_image_is_newest_matching_debian13_for_the_arch_and_pinned(self):
         api = FakeTencent()
         self.assertEqual(pt.ensure_image(api, self.cfg, self.st), "img-deb13a")
-        api.images.append({"ImageId": "img-deb13b", "ImageName": "Debian Server 13.3 64位",
+        api.images.append({"ImageId": "img-deb13b", "ImageName": "Debian 13.3 64bit",
                            "CreatedTime": "2026-12-01T00:00:00Z", "Architecture": "x86_64", "ImageState": "NORMAL"})
         self.assertEqual(pt.ensure_image(api, self.cfg, self.st), "img-deb13a")  # pinned
         self.assertEqual(pt.ensure_image(api, self.cfg, self.st, fresh=True), "img-deb13b")
@@ -109,6 +113,18 @@ class ProvisionTencentTest(unittest.TestCase):
         self.assertTrue(ud.startswith("#cloud-config\n"))
         self.assertIn("ssh-ed25519 AAAAadmin admin@pc", ud)
         self.assertEqual(api.eips[self.st.eip_id]["InstanceId"], self.st.instance_id)
+
+    def test_real_catalogue_without_created_time_picks_the_newest_debian_13(self):
+        # what DescribeImages really answered on 2026-12-20: CreatedTime null everywhere, and a 9.13
+        api = FakeTencent()
+        api.images = [{"ImageId": f"img-{n}", "ImageName": name, "CreatedTime": None, "Architecture": a,
+                       "ImageState": "NORMAL"} for n, (name, a) in enumerate([
+                          ("Debian 13.10 64bit", "arm"), ("Debian 13.6 64bit", "x86_64"), ("Debian 13.7 64bit", "x86_64"),
+                          ("Debian 9.13 64bit", "x86_64"), ("Debian 12.11 64bit", "x86_64"),
+                          ("Debian 13.0 64bit", "x86_64")])]
+        self.assertEqual(pt.find_image(api, self.cfg), "img-2")
+        self.cfg.arch = "aarch64"
+        self.assertEqual(pt.find_image(api, self.cfg), "img-0")
 
     def test_configured_spot_price_skips_the_inquiry(self):
         api = FakeTencent()
@@ -149,7 +165,7 @@ class ProvisionTencentTest(unittest.TestCase):
         api = FakeTencent({"gone_images": ["img-deb13a"]})
         self.st.image_id = "img-deb13a"
         api.images = [i for i in api.images if i["ImageId"] != "img-deb13a"] + [
-            {"ImageId": "img-deb13c", "ImageName": "Debian Server 13.4 64位", "CreatedTime": "2026-12-10T00:00:00Z",
+            {"ImageId": "img-deb13c", "ImageName": "Debian 13.4 64bit", "CreatedTime": "2026-12-10T00:00:00Z",
              "Architecture": "x86_64", "ImageState": "NORMAL"}]
         self.build(api)
         self.assertEqual(api.instances[self.st.instance_id]["ImageId"], "img-deb13c")

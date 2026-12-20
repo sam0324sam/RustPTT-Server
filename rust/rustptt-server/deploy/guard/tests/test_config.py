@@ -69,7 +69,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(c.provider, "tencent")
         self.assertEqual(c.eip_bandwidth_mbps, 100)
         self.assertEqual(c.disk_category, "CLOUD_BSSD")
-        self.assertEqual(c.image_name_pattern, "Debian*13*")
+        self.assertEqual(c.image_name_pattern, "Debian 13.*")
         self.assertIn("SA5.MEDIUM2", c.spot_types)
         self.assertIsNone(c.spot_max_price)
 
