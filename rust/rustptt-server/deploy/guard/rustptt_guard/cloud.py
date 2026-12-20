@@ -59,6 +59,8 @@ def cloud_env(environ) -> dict:
 
 
 class Aliyun:
+    label = "阿里雲"
+
     def __init__(self, region, env, runner=subprocess.run, binary="aliyun"):
         self.region, self.env, self.runner, self.binary = region, env, runner, binary
 

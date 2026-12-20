@@ -7,8 +7,8 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, deploy, ota_mirror, provision, store, watch
-from .cloud import Aliyun, CloudError, cloud_env
+from . import config, deploy, ota_mirror, providers, store, watch
+from .cloud import CloudError, cloud_env
 from .deploy import wait_ping
 from .notify import Notifier
 
@@ -38,6 +38,7 @@ def up(cfg, secrets, data_dir, cloud, notifier, *, run=subprocess.run, http_get=
 
 def _up(cfg, secrets, data_dir, cloud, notifier, run, http_get, ping, sleep):
     site = Path(data_dir) / cfg.name
+    provision = providers.module(cfg)
     started = time.time()
     st = store.load(data_dir, cfg.name)
 
@@ -79,6 +80,7 @@ def redeploy(cfg, secrets, data_dir, *, run=subprocess.run, http_get=deploy.http
 
 def _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep):
     st = store.load(data_dir, cfg.name)
+    provision = providers.module(cfg)
     if not st.eip_ip:
         raise SystemExit(f"{cfg.name}: no server yet, run up first")
     if st.instance_id != st.deployed_instance_id:
@@ -93,8 +95,9 @@ def _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep):
 
 
 def status_line(cloud, cfg, st, data_dir) -> str:
+    provision = providers.module(cfg)
     try:
-        items = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg)).get("Instances", {}).get("Instance", [])
+        items = provision.list_instances(cloud, cfg)
         inst = provision.pick(items, st)["Status"] if items else "none"
         if len(items) > 1:
             inst += f"(+{len(items) - 1} extra)"
@@ -132,7 +135,7 @@ def main(argv=None):
             for conf in sorted(Path(config_dir).glob("*.conf")):
                 try:
                     cfg = config.load_site(config_dir, conf.stem)
-                    print(status_line(Aliyun(cfg.region, cloud_env(os.environ)), cfg, store.load(data_dir, cfg.name),
+                    print(status_line(providers.client(cfg, cloud_env(os.environ)), cfg, store.load(data_dir, cfg.name),
                                       data_dir))
                 except config.ConfigError as e:
                     print(f"{conf.stem}: bad config: {e}")
@@ -141,7 +144,7 @@ def main(argv=None):
         if a.cmd == "redeploy":
             redeploy(cfg, secrets, data_dir)
             return
-        cloud = Aliyun(cfg.region, cloud_env(os.environ))
+        cloud = providers.client(cfg, cloud_env(os.environ))
         notifier = Notifier(secrets.telegram_token, secrets.telegram_chat_id, data_dir)
         up(cfg, secrets, data_dir, cloud, notifier)
     except (config.ConfigError, deploy.DeployError, CloudError, TimeoutError) as e:

@@ -1,6 +1,6 @@
 # rustptt-guard — RustPTT 雲端 VPS 的看守與重建
 
-跑在 NAS 的 Docker 裡的小工具（純 Python 標準庫）。它每 60 秒檢查一次阿里雲上的 RustPTT 伺服器 VPS（搶佔式實例）；
+跑在 NAS 的 Docker 裡的小工具（純 Python 標準庫）。它每 60 秒檢查一次阿里雲或騰訊雲上的 RustPTT 伺服器 VPS（搶佔式／競價實例）；
 連續 2 輪都找不到實例（被回收）就自動重建：開機器、綁原本的 EIP、安裝伺服器、還原身分，再用 Telegram 通知。
 映像檔 `ghcr.io/sam0324sam/rustptt-guard`（linux/amd64）由 CI 在 master 推送時建置。
 
@@ -33,6 +33,15 @@ TELEGRAM_CHAT_ID=change-me
 阿里雲金鑰只透過這兩個環境變數交給 `aliyun` CLI，不使用 profile 或設定檔；地區由站點設定的 `region` 決定。
 這裡用的是主帳號 AccessKey（使用者的決定）；`.env` 務必 `chmod 600`。
 
+騰訊雲站點（`provider = tencent`，見下節）改用這兩行，阿里雲那兩行可以不填：
+
+```
+TENCENTCLOUD_SECRET_ID=change-me
+TENCENTCLOUD_SECRET_KEY=change-me
+```
+
+兩家的金鑰都只檢查「有沒有填」，不會出現在日誌、通知或錯誤訊息裡。站點用的雲端沒有填金鑰時，該站點每輪都會回報設定錯誤，其他站點不受影響。
+
 ## 2. 站點設定 `sites/japan.conf`
 
 ```ini
@@ -44,6 +53,29 @@ server_version = <伺服器版本，例如發行頁上的版本號>
 ```
 
 公鑰放在 `sites/japan.authorized_keys` 與 `sites/japan.ota_keys`（一行一把）。
+
+### 騰訊雲站點 `sites/beijing.conf`
+
+```ini
+[site]
+provider = tencent
+region = ap-beijing
+zone = ap-beijing-6
+server_version = <伺服器版本>
+```
+
+`provider = tencent` 時，沒寫的選項用騰訊雲的預設值：
+
+| 選項 | 預設值 | 說明 |
+|---|---|---|
+| `spot_types` / `payg_types` | `SA5.MEDIUM2 SA3.MEDIUM2 S5.MEDIUM2 SA2.MEDIUM2` | 2 核 2G，北京競價的最小規格，依序嘗試 |
+| `image_name_pattern` | `Debian*13*` | 公用映像名稱 |
+| `disk_category` | `CLOUD_BSSD` | 系統碟類型 |
+| `eip_bandwidth_mbps` | `100` | 彈性 IP 頻寬上限，按流量計費 |
+| `spot_max_price` | 不寫 | 競價出價；不寫就用該機型的按量價格，只在機房缺貨時被收回 |
+
+騰訊雲的資源一樣打上 `rustptt-site=<站點>` 標籤：VPC、子網、安全組（TCP/UDP 連接埠、TCP 22，出站全開）、彈性 IP、金鑰對（名稱 `rustptt_<站點>`）。
+頻寬是上限而不是保證：按流量計費只收實際用量，上限只是擋住失控時的帳單，建議另外在騰訊雲主控台設費用告警。
 
 ## 3. 放入身分種子
 
@@ -87,7 +119,7 @@ docker compose run --rm rustptt-guard resume japan  # 恢復看守
 注意：
 
 - `watch` 只負責「重建」；必須先成功 `up` 過一次（記錄了已部署的實例），否則回報 `not-set-up` 而不動作。
-- 沒有在環境變數設定阿里雲金鑰時，`status` 也會以 1 結束（和其他指令一樣需要 `.env`）。
+- 站點所用雲端的金鑰沒有設定時，該站點的指令會以 1 結束（`status` 會把它列為設定錯誤）。
 - `up` 缺少 `data/japan/state-seed.json` 會直接停下來；站點已 `pause` 時 `up` 也會拒絕執行（先 `resume`）。
 - 對已在運作的站點再跑一次 `up`，會重新匯入身分種子並重啟伺服器：之後新增的頻道、註冊會遺失。
 - `up`、`redeploy` 與看守不會同時處理同一個站點：看守正在處理時，指令會等它這一輪結束（最多 10 分鐘，逾時以 1 結束）。
@@ -95,12 +127,12 @@ docker compose run --rm rustptt-guard resume japan  # 恢復看守
 - 第一次 `up` 會把當時符合 `image_name_pattern` 的映像記在 `data/japan/state.json`，之後每次重建都用同一個映像
   （該映像下架時才重新查一次）。
 - 容器有 healthcheck：`data/heartbeat` 3 分鐘內沒更新就是 unhealthy（啟動後 5 分鐘內不算，因為第一輪可能卡在長時間部署）。單輪超過 3 分鐘（重建或 `redeploy`）也可能短暫顯示 unhealthy，不影響運作，也不會觸發重啟。
-- 阿里雲 API 暫時出錯、被限流時，那一輪不做任何動作（只有「明確回報沒有實例」才算實例不見）。
+- 雲端 API 暫時出錯、被限流時，那一輪不做任何動作（只有「明確回報沒有實例」才算實例不見）。
 - OTA 的 APK 會自動備份：伺服器正常時，看守每 10 分鐘看一次 VPS 上的 `latest.json`，版本變了就把 APK 存到 `data/japan/ota/`（核對 sha256）。重建或 `up` 裝完伺服器後，若 VPS 上還沒有 APK，就把這份放回去，通知會寫「APK 已補回 …」。已經有 APK 的伺服器（例如 CI 剛推過）不會被覆蓋。
 
 ## 5. 旅程結束：先 `pause` 再釋放資源
 
-到阿里雲主控台釋放（刪除）實例、EIP 之前，**先**執行：
+到阿里雲／騰訊雲主控台釋放（刪除）實例、EIP 之前，**先**執行：
 
 ```sh
 docker compose run --rm rustptt-guard pause japan
@@ -119,7 +151,7 @@ docker compose run --rm rustptt-guard pause japan
 按量付費實例開著時，看守視為正常（`ok`），**不會**自己換回搶佔式。要手動換回：
 
 1. `docker compose run --rm rustptt-guard pause japan`
-2. 到阿里雲主控台刪除按量付費的實例（EIP 保留）
+2. 到主控台刪除按量付費的實例（EIP 保留）
 3. `docker compose run --rm rustptt-guard resume japan`
 
 恢復後看守連續 2 輪（約 2 分鐘）看不到實例，就會重新建立，並再次從搶佔式機型開始嘗試。
@@ -129,4 +161,5 @@ docker compose run --rm rustptt-guard pause japan
 
 - `docker compose logs -f` 看每輪的結果；Telegram 會通知「找不到實例」「重建成功」「重建失敗」「認證錯誤」「改開按量付費」。
 - `<EIP>` 是 `status` 顯示的位址；手機端的伺服器位址不需要改，因為重建會綁回同一個 EIP。
-- 完整設計見 [`docs/superpowers/specs/2026-12-19-cloud-guard-design.md`](../../../../docs/superpowers/specs/2026-12-19-cloud-guard-design.md)。
+- 完整設計見 [`docs/superpowers/specs/2026-12-19-cloud-guard-design.md`](../../../../docs/superpowers/specs/2026-12-19-cloud-guard-design.md)，
+  騰訊雲版本見 [`docs/superpowers/specs/2026-12-20-guard-tencent-design.md`](../../../../docs/superpowers/specs/2026-12-20-guard-tencent-design.md)。

@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cloud import CloudError, NoStock
+from .cloud import CloudError, NoStock, Transient
 
 log = logging.getLogger("rustptt_guard")
 
@@ -121,9 +121,18 @@ def user_data(keys: Keys, cfg) -> str:
             "ssh_authorized_keys:\n" + authorized)
 
 
+def list_instances(cloud, cfg) -> list:
+    """The site's tagged instances. Each has InstanceId, Status (Running, Stopped, Pending...), CreationTime,
+    InstanceType and SpotStrategy: the shape every provider hands to pick() / adopt() and the watch."""
+    r = cloud.call("ecs", "DescribeInstances", **tag(cfg))
+    if "Instances" not in r:  # only an explicit empty list counts as "gone"
+        raise Transient("NoInstances", "DescribeInstances answered without an Instances list")
+    return r["Instances"].get("Instance", [])
+
+
 def adopt_instance(cloud, cfg, st) -> bool:
     """Use the site's existing instance, if any (found by tag; picked the same way as the watch does)."""
-    items = _items(cloud.call("ecs", "DescribeInstances", **tag(cfg)), "Instances", "Instance")
+    items = list_instances(cloud, cfg)
     if items:
         adopt(st, pick(items, st))
     return bool(items)

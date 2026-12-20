@@ -4,8 +4,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, deploy, ota_mirror, provision, store
-from .cloud import Aliyun, AuthError, CloudError, Throttled, Transient, cloud_env
+from . import config, deploy, ota_mirror, providers, store
+from .cloud import AuthError, CloudError, Throttled, Transient, cloud_env
 from .notify import Notifier
 
 log = logging.getLogger("rustptt_guard")
@@ -26,7 +26,7 @@ def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=
     def api_error(e):
         log.warning("%s: cloud API error, taking no action: %s", name, e)
         if isinstance(e, AuthError):
-            notifier.send(f"auth-{name}", f"RustPTT {name} 阿里雲認證錯誤: {e.code}")
+            notifier.send(f"auth-{name}", f"RustPTT {name} {providers.label(cfg)}認證錯誤: {e.code}")
         return "api-error"
 
     if paused():
@@ -46,11 +46,9 @@ def step(cloud, cfg, st, secrets, notifier, data_dir, *, clock=time.time, sleep=
 def _reconcile(cloud, cfg, st, notifier, data_dir, clock, sleep, run, http_get, ping, secrets, paused, save,
                api_error):
     name = cfg.name
+    provision = providers.module(cfg)
     try:
-        r = cloud.call("ecs", "DescribeInstances", **provision.tag(cfg))
-        if "Instances" not in r:  # only an explicit empty list counts as "gone"
-            raise Transient("NoInstances", "DescribeInstances answered without an Instances list")
-        items = r["Instances"].get("Instance", [])
+        items = provision.list_instances(cloud, cfg)
     except CloudError as e:  # whatever went wrong, a failed look is not proof that the instance is gone
         return api_error(e)
     try:
@@ -95,6 +93,7 @@ def _reconcile(cloud, cfg, st, notifier, data_dir, clock, sleep, run, http_get, 
 
 
 def _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save):
+    provision = providers.module(cfg)
     keys = provision.ensure_keys(data_dir, cfg.name)
     st.rebuild_started = st.rebuild_started or clock()
     provision.ensure_base(cloud, cfg, st, sleep=sleep)
@@ -114,6 +113,7 @@ def _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save):
 
 
 def _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save):
+    provision = providers.module(cfg)
     site = Path(data_dir) / cfg.name
     provision.write_known_hosts(provision.ensure_keys(data_dir, cfg.name), st.eip_ip)
     bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
@@ -131,7 +131,7 @@ def _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, p
 
 
 def run(config_dir, data_dir, *, interval=60, clock=time.time, sleep=time.sleep, env=None,
-        notifier=None, cloud_factory=Aliyun, step_fn=step):
+        notifier=None, cloud_factory=None, step_fn=step):
     """Loop forever over every site in config_dir. One site failing never stops the others."""
     secrets = config.load_secrets(env if env is not None else {})
     if not secrets.server_password:
@@ -143,7 +143,8 @@ def run(config_dir, data_dir, *, interval=60, clock=time.time, sleep=time.sleep,
             try:
                 cfg = config.load_site(config_dir, name)
                 st = store.load(data_dir, name)
-                cloud = cloud_factory(cfg.region, cloud_env(env))
+                cloud = (cloud_factory(cfg.region, cloud_env(env)) if cloud_factory
+                         else providers.client(cfg, cloud_env(env)))
                 step_fn(cloud, cfg, st, secrets, notifier, data_dir, clock=clock)
             except Exception as e:
                 log.exception("%s: watch round failed", name)
