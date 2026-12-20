@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 
-from rustptt_guard import cli, deploy, provision, store, watch
+from rustptt_guard import cli, cos, deploy, provision, store, watch
+from rustptt_guard.cloud import CloudError
 from rustptt_guard.config import SiteConfig, Secrets
 from fake_aliyun import make_api
 
@@ -144,6 +145,7 @@ class SlowLink:
     """ssh to a server over a link that carries at most `per_try` bytes before the transfer is cut."""
     def __init__(self, per_try, corrupt=False):
         self.per_try, self.corrupt, self.file, self.sent = per_try, corrupt, b"", []
+        self.bucket, self.curl_argv = {}, []
 
     def __call__(self, argv, **kw):
         import re
@@ -156,6 +158,17 @@ class SlowLink:
             return CompletedProcess(argv, 0, f"{len(self.file)}\n", "")
         if cmd.startswith("rm -f"):
             self.file = b""
+            return CompletedProcess(argv, 0, "", "")
+        if "curl " in cmd:  # the presigned URL arrives on stdin only
+            self.curl_argv.append(argv)
+            m = re.search(r'url = "fake://(\w+)/(.+)"', kw["input"])
+            method, key = m.group(1), m.group(2)
+            if method == "GET":
+                if key not in self.bucket:
+                    return CompletedProcess(argv, 22, "", "")
+                self.file = self.bucket[key]
+            else:
+                self.bucket[key] = self.file
             return CompletedProcess(argv, 0, "", "")
         if cmd.startswith("cat >> "):
             data = kw["input"]
@@ -200,6 +213,75 @@ class PushResumableTest(unittest.TestCase):
         link.file = b"Y" * 10240
         deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz")
         self.assertEqual(link.file, self.f.read_bytes())
+
+
+class FakeCache:
+    """The bucket lives in the SlowLink (the server reads and writes it there); the NAS side may fail."""
+    def __init__(self, link, upload_fails=False):
+        self.link, self.upload_fails, self.uploads = link, upload_fails, []
+
+    def url(self, method, key):
+        return f"fake://{method}/{key}"
+
+    def has(self, key):
+        return key in self.link.bucket
+
+    def upload(self, key, local):
+        if self.upload_fails:
+            raise CloudError("CosUnreachable", "x")
+        self.uploads.append(key)
+        self.link.bucket[key] = Path(local).read_bytes()
+
+
+class PushThroughCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.f = Path(self.tmp.name) / "b.tar.gz"
+        self.f.write_bytes(bytes(range(256)) * 40)
+        self.key = cos.object_key(hashlib.sha256(self.f.read_bytes()).hexdigest(), "b.tar.gz")
+
+    def test_a_cached_file_comes_from_the_bucket_not_the_slow_link(self):
+        link = SlowLink(per_try=10)
+        link.bucket[self.key] = self.f.read_bytes()
+        c = FakeCache(link)
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=c)
+        self.assertEqual(link.file, self.f.read_bytes())
+        self.assertEqual((link.sent, c.uploads), ([], []))
+
+    def test_a_new_file_goes_to_the_bucket_from_the_nas_then_to_the_server(self):
+        link = SlowLink(per_try=10)
+        c = FakeCache(link)
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=c)
+        self.assertEqual(link.file, self.f.read_bytes())
+        self.assertEqual((link.sent, c.uploads), ([], [self.key]))
+
+    def test_without_acceleration_it_goes_the_slow_way_then_into_the_bucket(self):
+        link = SlowLink(per_try=4000)
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=FakeCache(link, upload_fails=True))
+        self.assertEqual(link.file, self.f.read_bytes())
+        self.assertEqual(link.sent, [10240, 6240, 2240])
+        self.assertEqual(link.bucket[self.key], self.f.read_bytes())
+
+    def test_already_on_the_server_still_fills_the_bucket(self):
+        link = SlowLink(per_try=10)
+        link.file = self.f.read_bytes()
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=FakeCache(link))
+        self.assertEqual(link.sent, [])
+        self.assertEqual(link.bucket[self.key], self.f.read_bytes())
+
+    def test_a_wrong_cached_copy_is_not_used(self):
+        link = SlowLink(per_try=10**6)
+        link.bucket[self.key] = b"Z" * 10240
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=FakeCache(link))
+        self.assertEqual(link.file, self.f.read_bytes())
+        self.assertEqual(link.bucket[self.key], self.f.read_bytes())  # and the bad copy is replaced
+
+    def test_the_presigned_url_never_reaches_a_command_line(self):
+        link = SlowLink(per_try=10**6)
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=FakeCache(link))
+        self.assertTrue(link.curl_argv)
+        self.assertFalse([a for argv in link.curl_argv for a in argv if "fake://" in a])
 
 
 class UpTest(unittest.TestCase):

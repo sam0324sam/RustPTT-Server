@@ -83,7 +83,7 @@ def _reconcile(cloud, cfg, st, notifier, data_dir, clock, sleep, run, http_get, 
             return "skip-paused"
         if st.instance_id == st.deployed_instance_id:  # restarted, and the server on it is already installed
             return "started"
-        return _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save)
+        return _deploy(cloud, cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save)
     except (AuthError, Throttled, Transient) as e:
         return api_error(e)
     except Exception as e:  # NoStock, DeployError, TimeoutError...: say so, and try again next round
@@ -115,33 +115,42 @@ def _create(cloud, cfg, st, notifier, data_dir, clock, sleep, paused, save):
     return "created"
 
 
-def _deploy(cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save):
+def _deploy(cloud, cfg, st, secrets, notifier, data_dir, clock, sleep, run, http_get, ping, save):
     provision = providers.module(cfg)
     site = Path(data_dir) / cfg.name
     provision.write_known_hosts(provision.ensure_keys(data_dir, cfg.name), st.eip_ip)
     bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
-    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep)
+    cache = providers.cache(cfg, cloud)
+    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep,
+                   cache=cache)
     if not deploy.wait_ping(ping, st.eip_ip, cfg.port, sleep):
         raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
     st.deployed_instance_id = st.instance_id
     took = f", 耗時 {int(clock() - st.rebuild_started)} 秒" if st.rebuild_started else ""
     st.rebuild_started = 0.0
     save()
-    apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run)
+    apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run, cache=cache)
     notifier.send(f"rebuilt-{cfg.name}", f"RustPTT {cfg.name} 重建 3/3 重建成功 ✅\n"
                   f"對講機連線位址：{st.eip_ip}:{cfg.port}\n{st.instance_type} ({st.billing}){took}"
                   + (f"\nAPK 已補回 {apk}" if apk else ""), dedupe_s=0)
     return "deployed"
 
 
-def run(config_dir, data_dir, *, interval=60, clock=time.time, sleep=time.sleep, env=None,
-        notifier=None, cloud_factory=None, step_fn=step):
-    """Loop forever over every site in config_dir. One site failing never stops the others."""
+INTERVAL = 30  # seconds between rounds: how long a dead server can go unnoticed
+FAST_INTERVAL = 10  # ...and while a rebuild is under way (confirming a miss, a new machine booting)
+FAST = ("missing-1", "created", "wait")
+
+
+def run(config_dir, data_dir, *, interval=INTERVAL, fast_interval=FAST_INTERVAL, clock=time.time, sleep=time.sleep,
+        env=None, notifier=None, cloud_factory=None, step_fn=step):
+    """Loop forever over every site in config_dir. One site failing never stops the others. A round that
+    left a rebuild half way comes back after fast_interval: the whole outage should stay within minutes."""
     secrets = config.load_secrets(env if env is not None else {})
     if not secrets.server_password:
         raise config.ConfigError("RUSTPTT_SERVER_PASSWORD is not set")
     notifier = notifier or Notifier(secrets.telegram_token, secrets.telegram_chat_id, data_dir)
     while True:
+        hurry = False
         for conf in sorted(Path(config_dir).glob("*.conf")):
             name = conf.stem
             try:
@@ -149,10 +158,10 @@ def run(config_dir, data_dir, *, interval=60, clock=time.time, sleep=time.sleep,
                 st = store.load(data_dir, name)
                 cloud = (cloud_factory(cfg.region, cloud_env(env)) if cloud_factory
                          else providers.client(cfg, cloud_env(env)))
-                step_fn(cloud, cfg, st, secrets, notifier, data_dir, clock=clock)
+                hurry = step_fn(cloud, cfg, st, secrets, notifier, data_dir, clock=clock) in FAST or hurry
             except Exception as e:
                 log.exception("%s: watch round failed", name)
                 notifier.send(f"error-{name}", f"RustPTT {name} 監控出錯: {type(e).__name__}: {str(e)[:200]}")
         Path(data_dir).mkdir(parents=True, exist_ok=True)
         (Path(data_dir) / "heartbeat").write_text(str(int(clock())))
-        sleep(interval)
+        sleep(fast_interval if hurry else interval)

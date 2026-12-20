@@ -117,5 +117,29 @@ class CliTest(unittest.TestCase):
         self.assertEqual((self.data / "heartbeat").read_text(), "1234")
 
 
+    def test_a_rebuild_under_way_comes_back_sooner(self):
+        results = iter(["ok", "missing-1", "created", "wait", "deployed"])
+        slept = []
+
+        class Stop(Exception):
+            pass
+
+        def sleep(s):
+            slept.append(s)
+            if len(slept) == 5:
+                raise Stop
+
+        class N:
+            def send(s, key, text, dedupe_s=1800):
+                pass
+
+        for conf in list(self.conf.glob("*.conf"))[1:]:  # one site, so each round is one step
+            conf.unlink()
+        with self.assertRaises(Stop):
+            watch.run(self.conf, self.data, clock=lambda: 1.0, sleep=sleep, env=ENV, notifier=N(),
+                      cloud_factory=lambda region, env: None, step_fn=lambda *a, **k: next(results))
+        self.assertEqual(slept, [30, 10, 10, 10, 30])
+
+
 if __name__ == "__main__":
     unittest.main()

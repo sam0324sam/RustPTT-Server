@@ -1,5 +1,5 @@
 """Which cloud a site runs on (`provider` in its config): the provision module, the API client, the name to show."""
-from . import provision, provision_tencent
+from . import cos, provision, provision_tencent
 from .cloud import Aliyun
 from .config import ConfigError
 from .tencent import Tencent
@@ -23,3 +23,9 @@ def client(cfg, env):
     if missing:
         raise ConfigError(f"{cfg.name} ({label(cfg)}): {' / '.join(missing)} not set")
     return (Tencent if cfg.provider == "tencent" else Aliyun)(cfg.region, env)
+
+
+def cache(cfg, cloud):
+    """The same-region file cache for deploys (cos.Cache), or None: only Tencent sites have one, and a cache
+    that cannot be had only means the slow path."""
+    return cos.for_site(cloud, cfg) if cfg.provider == "tencent" else None

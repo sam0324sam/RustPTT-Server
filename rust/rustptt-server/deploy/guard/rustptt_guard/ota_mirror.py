@@ -91,7 +91,7 @@ def mirror(cfg, st, data_dir, *, run=subprocess.run, clock=time.time, every=CHEC
     return "updated"
 
 
-def restore(cfg, st, data_dir, *, run=subprocess.run) -> str:
+def restore(cfg, st, data_dir, *, run=subprocess.run, cache=None) -> str:
     """Put the NAS copy on the server. Returns none (no intact copy), no-account (the server has no
     OTA account), present (it already offers an APK; never overwritten) or restored."""
     d = local_dir(data_dir, cfg.name)
@@ -109,10 +109,10 @@ def restore(cfg, st, data_dir, *, run=subprocess.run) -> str:
         return "present"
     if r.returncode != 0:
         raise RuntimeError(f"OTA check failed (rc={r.returncode})")
-    # the apk (7 MB) goes up resumably, like the server bundle: the link to a mainland VPS can be very slow
+    # the apk (7 MB) goes up like the server bundle: from the COS cache, else resumably over the slow link
     from . import deploy
     cached = f"{deploy.CACHE}/apk-{m['sha256']}.apk"
-    deploy.push_resumable(run, deploy.ssh_opts(cfg, data_dir), target, apk, cached)
+    deploy.push_resumable(run, deploy.ssh_opts(cfg, data_dir), target, apk, cached, cache=cache)
     steps = [ssh(f"rm -rf {UPLOAD} && mkdir -m 700 {UPLOAD} && cp {q(cached)} {UPLOAD}/latest.apk"),
              scp(str(js), f"{target}:{UPLOAD}/")]
     # apk first, json last, each renamed into place: the server never sees a json without its apk
@@ -135,11 +135,11 @@ def mirror_quietly(cfg, st, data_dir, *, run=subprocess.run, clock=time.time) ->
         log.warning("%s: OTA copy not refreshed: %s: %s", cfg.name, type(e).__name__, e)
 
 
-def restore_quietly(cfg, st, data_dir, *, run=subprocess.run) -> str:
+def restore_quietly(cfg, st, data_dir, *, run=subprocess.run, cache=None) -> str:
     """restore() after an install: '2.2.0 (3071687)' when the APK went back, else ''. Never raises:
     the server is up either way, and the next CI push fills the directory too."""
     try:
-        if restore(cfg, st, data_dir, run=run) == "restored":
+        if restore(cfg, st, data_dir, run=run, cache=cache) == "restored":
             return describe(data_dir, cfg.name)
     except Exception as e:
         log.warning("%s: OTA copy not restored: %s: %s", cfg.name, type(e).__name__, e)

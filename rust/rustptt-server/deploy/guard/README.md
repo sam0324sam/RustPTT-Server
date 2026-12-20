@@ -1,6 +1,6 @@
 # rustptt-guard — RustPTT 雲端 VPS 的看守與重建
 
-跑在 NAS 的 Docker 裡的小工具（純 Python 標準庫）。它每 60 秒檢查一次阿里雲或騰訊雲上的 RustPTT 伺服器 VPS（搶佔式／競價實例）；
+跑在 NAS 的 Docker 裡的小工具（純 Python 標準庫）。它每 30 秒檢查一次阿里雲或騰訊雲上的 RustPTT 伺服器 VPS（搶佔式／競價實例）；
 連續 2 輪都找不到實例（被回收）就自動重建：開機器、綁原本的 EIP、安裝伺服器、還原身分，再用 Telegram 通知。
 映像檔 `ghcr.io/sam0324sam/rustptt-guard`（linux/amd64）由 CI 在 master 推送時建置。
 
@@ -77,6 +77,17 @@ server_version = <伺服器版本>
 騰訊雲的資源一樣打上 `rustptt-site=<站點>` 標籤：VPC、子網、安全組（TCP/UDP 連接埠、TCP 22，出站全開）、彈性 IP、金鑰對（名稱 `rustptt_<站點>`）。
 頻寬是上限而不是保證：按流量計費只收實際用量，上限只是擋住失控時的帳單，建議另外在騰訊雲主控台設費用告警。
 
+**北京內網快取（COS）。** 從台灣到大陸機器的線路只有每秒 10–17 KB，15 MB 的伺服器安裝包要傳 20 分鐘以上。
+所以騰訊雲站點每次部署都經過一個同地域的私有儲存桶 `rustptt-<站點>-<APPID>`（第一次自動建立，並開啟全球加速）：
+
+- NAS → 儲存桶：走全球加速，約每秒 700 KB，安裝包約 20 秒，APK 約 10 秒；同一個檔案（依 sha256 命名）只傳一次。
+- 儲存桶 → 機器：走騰訊雲內網，約每秒 65 MB，一秒內完成，不收內網流量費。
+- 機器上從不放金鑰：它只拿到單一檔案、幾分鐘內有效的預簽名網址，經 ssh 標準輸入傳過去，不進指令列也不進日誌。
+- 快取壞了或拿不到時，自動改走原本的 ssh 續傳（慢但會完成），完成後機器再把檔案補進儲存桶。
+
+費用：存儲幾十 MB 每月不到 0.01 元；全球加速上傳每 GB 約 0.5 元起（一次部署不到 0.02 元）；內網下載免費。
+旅程結束、釋放資源時，這個儲存桶可以在 COS 主控台一起刪掉。
+
 ## 3. 放入身分種子
 
 身分種子是測試機上 `/var/lib/rustptt-server/rustptt-server.json` 的複本（含 TLS 憑證與頻道樹，
@@ -108,7 +119,7 @@ docker pull ghcr.io/sam0324sam/rustptt-guard:latest
 ```sh
 docker compose pull                                  # 取得最新映像（第一次見下方「確認能拉取映像」）
 docker compose run --rm rustptt-guard up japan       # 第一次建置：開機器、綁 EIP、安裝、還原種子
-docker compose up -d                                 # 開始看守（每 60 秒一輪）
+docker compose up -d                                 # 開始看守（每 30 秒一輪）
 docker compose logs -f                               # 看日誌
 docker compose run --rm rustptt-guard status         # 每個站點一行狀態
 docker compose run --rm rustptt-guard redeploy japan # 把 server_version 指定的版本裝到現有機器上
@@ -138,7 +149,7 @@ docker compose run --rm rustptt-guard resume japan  # 恢復看守
 docker compose run --rm rustptt-guard pause japan
 ```
 
-否則看守會把刪掉的實例當成被回收，2 輪後自動重建一台。暫停後，看守完全不會動該站點。
+否則看守會把刪掉的實例當成被回收，連續 2 次看不到（約 30–40 秒）就自動重建一台。暫停後，看守完全不會動該站點。
 只有 `resume` 會解除暫停；`up` 不會（站點暫停時 `up` 直接拒絕）。要再次使用時：
 
 - 只暫停、資源沒刪：`resume japan` 即可。

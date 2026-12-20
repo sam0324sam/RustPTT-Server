@@ -11,6 +11,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from . import cos
+from .cloud import CloudError
 from .provision import wait_for
 
 log = logging.getLogger("rustptt_guard")
@@ -62,27 +64,62 @@ def fetch_bundle(version, arch, cache_dir, http_get=http_get) -> Path:
 def ssh_opts(cfg, data_dir) -> list:
     """The guard's ssh/scp options for a site: its deploy key, and only the host key it put there."""
     site = Path(data_dir) / cfg.name
+    # One shared connection per server: a fresh ssh to a mainland VPS costs ~3 s of handshakes and a deploy makes
+    # about twenty. It lingers 30 s after the last use, and a dead link is noticed in ~15 s instead of hanging.
     return ["-i", str(site / "deploy_ed25519_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={site / 'known_hosts'}",
-            "-o", "ConnectTimeout=10"]
+            "-o", "ConnectTimeout=10", "-o", "ControlMaster=auto", "-o", f"ControlPath={site / 'ssh-%C'}",
+            "-o", "ControlPersist=30", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
 
 
-def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S, attempts=PUSH_ATTEMPTS):
+def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S, attempts=PUSH_ATTEMPTS,
+                   cache=None):
     """Copy `local` to `remote` (relative to the ssh user's home) so that a cut or timed-out transfer resumes
     where it stopped, in this call or a later one: the link from the NAS to a mainland VPS was measured at
-    ~17 KB/s (2026-12-20), so a 15 MB bundle takes about 15 minutes. Done when the remote sha256 matches."""
+    ~17 KB/s (2026-12-20), so a 15 MB bundle takes about 15 minutes. Done when the remote sha256 matches.
+
+    With a `cache` (cos.Cache, same region as the VPS) the file goes NAS -> bucket over global acceleration
+    (unless it is there already) and the server pulls it over the intranet: seconds, not minutes. Only when that
+    fails does it go the slow way, and then the server copies it into the bucket for next time."""
     local = Path(local)
     data = local.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     q = shlex.quote(remote)
-    alive = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]  # notice a dead link in about 1 min
 
     def ssh(cmd, **kw):
         kw.setdefault("text", True)
-        return run(["ssh", *opts, *alive, target, cmd], capture_output=True, **kw)
+        return run(["ssh", *opts, target, cmd], capture_output=True, **kw)
 
+    def there():
+        return ssh(f"echo {digest}' '{q} | sha256sum -c --status", timeout=120).returncode == 0
+
+    def curl(method, args):  # the presigned URL goes over stdin, never onto a command line or into a log
+        url = cache.url(method, cos.object_key(digest, local.name))
+        return ssh(f"curl -fsS --max-time 300 -K - {args}", input=f'url = "{url}"\n', timeout=330).returncode
+
+    if cache and not there():
+        key = cos.object_key(digest, local.name)
+        try:
+            if not cache.has(key):
+                started = time.time()
+                cache.upload(key, local)
+                log.info("deploy: %s uploaded to the COS cache in %.0f s", local.name, time.time() - started)
+        except CloudError as e:
+            log.info("deploy: %s not uploaded to the COS cache: %s", local.name, e.code)
+        rc = curl("GET", f"-o {q}.part && mv -f {q}.part {q} || {{ rm -f {q}.part; exit 1; }}")
+        if rc == 0 and there():
+            log.info("deploy: %s pulled from the COS cache (%d bytes)", local.name, len(data))
+            return
+        log.info("deploy: %s not in the COS cache (rc=%d), sending it the slow way", local.name, rc)
+    _push(ssh, there, local, data, q, attempt_s, attempts)
+    if cache:
+        rc = curl("PUT", f"-T {q} -o /dev/null")
+        log.info("deploy: %s %s the COS cache", local.name, "copied into" if rc == 0 else f"(rc={rc}) not copied into")
+
+
+def _push(ssh, there, local, data, q, attempt_s, attempts):
     for attempt in range(1, attempts + 1):
-        if ssh(f"echo {digest}' '{q} | sha256sum -c --status", timeout=120).returncode == 0:
+        if there():
             log.info("deploy: %s is on the server (%d bytes)", local.name, len(data))
             return
         r = ssh(f"mkdir -p \"$(dirname {q})\" && stat -c %s {q} 2>/dev/null || echo 0", timeout=120)
@@ -99,12 +136,13 @@ def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S
             ssh(f"cat >> {q}", input=data[have:], text=False, timeout=attempt_s)
         except subprocess.TimeoutExpired:
             log.info("deploy: upload attempt %d timed out after %d s; resuming", attempt, attempt_s)
-    if ssh(f"echo {digest}' '{q} | sha256sum -c --status", timeout=120).returncode == 0:
+    if there():
         return
     raise DeployError(f"upload of {local.name} not finished after {attempts} attempts; the next try resumes it")
 
 
-def install(cfg, st, data_dir, bundle, password, *, import_seed, run=subprocess.run, sleep=time.sleep):
+def install(cfg, st, data_dir, bundle, password, *, import_seed, run=subprocess.run, sleep=time.sleep,
+            cache=None):
     site = Path(data_dir) / cfg.name
     opts = ssh_opts(cfg, data_dir)
     target = f"{cfg.ssh_user}@{st.eip_ip}"
@@ -127,7 +165,7 @@ def install(cfg, st, data_dir, bundle, password, *, import_seed, run=subprocess.
     except TimeoutError as e:
         raise DeployError(str(e)) from None
     log.info("deploy: ssh is up on %s", st.eip_ip)
-    push_resumable(run, opts, target, bundle, f"{CACHE}/{bundle.name}")
+    push_resumable(run, opts, target, bundle, f"{CACHE}/{bundle.name}", cache=cache)
     uploads = []
     ota = None
     if import_seed:

@@ -15,7 +15,7 @@ import urllib.request
 from .cloud import AuthError, CloudError, NoStock, NotFound, Throttled, Transient
 from .config import ConfigError
 
-VERSIONS = {"cvm": "2017-03-12", "vpc": "2017-03-12"}
+VERSIONS = {"cvm": "2017-03-12", "vpc": "2017-03-12", "cam": "2019-01-16"}
 _CT = "application/json; charset=utf-8"
 _SIGNED = "content-type;host;x-tc-action"
 SECRET_ENV = ("TENCENTCLOUD_SECRET_ID", "TENCENTCLOUD_SECRET_KEY")

@@ -77,12 +77,14 @@ def _up(cfg, secrets, data_dir, cloud, notifier, run, http_get, ping, sleep):
         provision.bind_and_start(cloud, st, sleep=sleep)
         progress(4, "機器運行中，安裝伺服器、還原身分")
         bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, site / "bundles", http_get=http_get)
-        deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep)
+        cache = providers.cache(cfg, cloud)
+        deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=True, run=run, sleep=sleep,
+                       cache=cache)
         if not wait_ping(ping, st.eip_ip, cfg.port, sleep):
             raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
         st.deployed_instance_id, st.create_nonce = st.instance_id, ""  # the next rebuild gets a fresh ClientToken
         save()
-        apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run)
+        apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run, cache=cache)
     except Exception as e:
         notifier.send(f"up-{cfg.name}-failed", f"RustPTT {cfg.name} 建置失敗（第 {at[0]}/{UP_STEPS} 步）："
                       f"{type(e).__name__}: {str(e)[:200]}", dedupe_s=0)
@@ -98,15 +100,15 @@ def _billing(b):
 
 
 def redeploy(cfg, secrets, data_dir, *, run=subprocess.run, http_get=deploy.http_get, ping=deploy.udp_ping,
-             sleep=time.sleep, lock_wait=LOCK_WAIT):
+             sleep=time.sleep, lock_wait=LOCK_WAIT, cloud=None):
     """Install the configured version over the running server. The state stays as it is (no seed import)."""
     with store.site_lock(data_dir, cfg.name, lock_wait) as held:
         if not held:
             raise _busy(cfg.name)
-        _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep)
+        _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep, cloud)
 
 
-def _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep):
+def _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep, cloud=None):
     st = store.load(data_dir, cfg.name)
     provision = providers.module(cfg)
     if not st.eip_ip:
@@ -117,7 +119,8 @@ def _redeploy(cfg, secrets, data_dir, run, http_get, ping, sleep):
         raise config.ConfigError("RUSTPTT_SERVER_PASSWORD is not set")
     provision.write_known_hosts(provision.ensure_keys(data_dir, cfg.name), st.eip_ip)
     bundle = deploy.fetch_bundle(cfg.server_version, cfg.arch, Path(data_dir) / cfg.name / "bundles", http_get=http_get)
-    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=False, run=run, sleep=sleep)
+    deploy.install(cfg, st, data_dir, bundle, secrets.server_password, import_seed=False, run=run, sleep=sleep,
+                   cache=providers.cache(cfg, cloud) if cloud else None)  # a new version lands in the cache too
     if not wait_ping(ping, st.eip_ip, cfg.port, sleep):
         raise deploy.DeployError(f"installed, but no UDP ping answer from {st.eip_ip}:{cfg.port}")
 
@@ -143,7 +146,7 @@ def main(argv=None):
                    ("resume", "let the watch loop act on a site again"),
                    ("redeploy", "install the configured server version over the running one")):
         sub.add_parser(cmd, help=h).add_argument("site")
-    sub.add_parser("watch", help="check every site every 60 seconds and rebuild what is missing")
+    sub.add_parser("watch", help="check every site every 30 seconds and rebuild what is missing")
     sub.add_parser("status", help="one line per site")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -169,10 +172,10 @@ def main(argv=None):
                     print(f"{conf.stem}: bad config: {e}")
             return
         cfg = config.load_site(config_dir, a.site)
-        if a.cmd == "redeploy":
-            redeploy(cfg, secrets, data_dir)
-            return
         cloud = providers.client(cfg, cloud_env(os.environ))
+        if a.cmd == "redeploy":
+            redeploy(cfg, secrets, data_dir, cloud=cloud)
+            return
         notifier = Notifier(secrets.telegram_token, secrets.telegram_chat_id, data_dir)
         up(cfg, secrets, data_dir, cloud, notifier)
     except (config.ConfigError, deploy.DeployError, CloudError, TimeoutError) as e:
