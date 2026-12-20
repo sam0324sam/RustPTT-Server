@@ -203,10 +203,14 @@ def _not_this_type(e) -> bool:
 def create_instance(cloud, cfg, st, keys: Keys, nonce="") -> None:
     """Try each spot type, then each payg type. Only an error that says this type cannot be had (no stock, not
     sold in the zone, disk category, spot parameters, image gone) moves on to the next one. Every other error stops
-    at once: after a timeout or a 5xx the instance may exist, and the next type would carry another ClientToken."""
+    at once: after a timeout or a 5xx the instance may exist, and the next type would carry another ClientToken.
+    disk_category may list several categories: a type that refuses one (economy ecs.e-* want cloud_essd_entry,
+    t5 wants cloud_efficiency) tries the next before the next type."""
     image = ensure_image(cloud, cfg, st)
     spot = dict(SpotStrategy="SpotAsPriceGo", SpotInterruptionBehavior="Terminate")
-    plans = [(t, "spot", spot) for t in cfg.spot_types] + [(t, "payg", dict(SpotStrategy="NoSpot")) for t in cfg.payg_types]
+    disks = cfg.disk_category.split()
+    types = [(t, "spot", spot) for t in cfg.spot_types] + [(t, "payg", dict(SpotStrategy="NoSpot")) for t in cfg.payg_types]
+    plans = [(t, b, x, d) for t, b, x in types for d in disks]
     last = NoStock("NoStock", "no instance type configured")
     may_repin = not cfg.image_id
     # UserData holds the host private key: hand it to the CLI in a 0600 file, never on the command line
@@ -214,16 +218,19 @@ def create_instance(cloud, cfg, st, keys: Keys, nonce="") -> None:
     try:
         with os.fdopen(fd, "w") as f:
             f.write(base64.b64encode(user_data(keys, cfg).encode()).decode())
-        for itype, billing, extra in plans:
+        skip = None
+        for itype, billing, extra, disk in plans:
+            if (itype, billing) == skip:
+                continue  # this type is out for a reason other than its disk
             for _ in range(2):  # a second go only after the pinned image turned out to be gone
                 # same nonce, same plan -> same ClientToken: a repeated call returns the instance it already made
-                plan = f"{cfg.name}|{nonce}|{itype}|{billing}|{image}"
+                plan = f"{cfg.name}|{nonce}|{itype}|{billing}|{image}" + (f"|{disk}" if len(disks) > 1 else "")
                 token = hashlib.sha1(plan.encode()).hexdigest() if nonce else None
                 try:
                     r = cloud.call("ecs", "CreateInstance", InstanceType=itype, ZoneId=cfg.zone, ImageId=image,
                                    SecurityGroupId=st.sg_id, VSwitchId=st.vswitch_id, KeyPairName=keypair_name(cfg),
                                    InstanceName=f"rustptt-{cfg.name}", InternetMaxBandwidthOut=0, **extra,
-                                   **{"SystemDisk.Category": cfg.disk_category, "SystemDisk.Size": cfg.system_disk_gb},
+                                   **{"SystemDisk.Category": disk, "SystemDisk.Size": cfg.system_disk_gb},
                                    **tag(cfg), **({"ClientToken": token} if token else {}), files={"UserData": ud_file})
                 except CloudError as e:
                     if not _not_this_type(e):
@@ -235,7 +242,9 @@ def create_instance(cloud, cfg, st, keys: Keys, nonce="") -> None:
                         log.info("image %s is gone (%s), now using %s", old, e.code, image)
                         if image != old:
                             continue
-                    log.info("%s (%s) failed: %s, trying the next type", itype, billing, e.code)
+                    if not e.code.startswith("InvalidSystemDiskCategory."):
+                        skip = (itype, billing)
+                    log.info("%s (%s, %s) failed: %s, trying the next", itype, billing, disk, e.code)
                     break
                 st.instance_id, st.instance_type, st.billing = r["InstanceId"], itype, billing
                 return

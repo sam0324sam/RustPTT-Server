@@ -203,6 +203,24 @@ class ProvisionTest(unittest.TestCase):
         self.assertEqual((self.st.instance_type, self.st.billing), ("t2", "spot"))
         self.assertEqual(len(self.creates(api)), 2)
 
+    def test_each_type_tries_the_listed_disk_categories_in_order(self):
+        self.cfg.disk_category = "cloud_essd_entry cloud_efficiency"
+        api = self.api({"disks": {"t1": ["cloud_efficiency"]}})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual((self.st.instance_type, self.st.billing), ("t1", "spot"))
+        self.assertEqual([a[a.index("--SystemDisk.Category") + 1] for a in self.creates(api)],
+                         ["cloud_essd_entry", "cloud_efficiency"])
+        self.assertEqual(api.state()["instance"][self.st.instance_id]["SystemDisk.Category"], "cloud_efficiency")
+
+    def test_a_type_out_for_another_reason_skips_its_other_disks(self):
+        self.cfg.disk_category = "cloud_essd_entry cloud_efficiency"
+        api = self.api({"no_stock": ["t1"]})
+        provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)
+        provision.create_instance(api, self.cfg, self.st, self.keys())
+        self.assertEqual([(a[a.index("--InstanceType") + 1], a[a.index("--SystemDisk.Category") + 1])
+                          for a in self.creates(api)], [("t1", "cloud_essd_entry"), ("t2", "cloud_essd_entry")])
+
     def test_auth_error_stops_the_type_loop(self):
         api = self.api({"type_errors": {"t1": "InvalidAccessKeyId.NotFound"}})
         provision.ensure_base(api, self.cfg, self.st, sleep=noop_sleep)

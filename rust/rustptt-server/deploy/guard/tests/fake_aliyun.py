@@ -4,6 +4,7 @@
 State: JSON file at $FAKE_ALIYUN_STATE.
 Faults: $FAKE_ALIYUN_FAULTS = {"errors": {"<Action>": "<ErrorCode>"}, "no_stock": ["<InstanceType>", ...],
                               "type_errors": {"<InstanceType>": "<ErrorCode>"},
+                              "disks": {"<InstanceType>": ["<SystemDisk.Category>", ...]},  # the only ones it takes
                               "more_images": [{"ImageId": ..., "ImageName": ..., "CreationTime": ...}],
                               "gone_images": ["<ImageId>", ...],
                               "fail_after_create": {"<InstanceType>": "<ErrorCode>"}}  # made it, then errored
@@ -85,6 +86,9 @@ def create_instance(st, p):
         raise Fail("OperationDenied.NoStock")
     if p.get("InstanceType") in st["faults"].get("type_errors", {}):
         raise Fail(st["faults"]["type_errors"][p["InstanceType"]])
+    takes = st["faults"].get("disks", {}).get(p.get("InstanceType"))
+    if takes is not None and p.get("SystemDisk.Category") not in takes:
+        raise Fail("InvalidSystemDiskCategory.ValueNotSupported")
     if p.get("SpotStrategy", "NoSpot") != "NoSpot" and not p.get("ZoneId"):
         raise Fail("InvalidSpotParam.EmptyZoneID")
     if p.get("ImageId") in st["faults"].get("gone_images", []):

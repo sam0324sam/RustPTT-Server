@@ -166,7 +166,7 @@ def _not_this_type(e) -> bool:
 
 def _base_params(cfg, st, itype, image):
     return dict(Placement={"Zone": cfg.zone}, ImageId=image, InstanceType=itype,
-                SystemDisk={"DiskType": cfg.disk_category, "DiskSize": cfg.system_disk_gb},
+                SystemDisk={"DiskType": cfg.disk_category.split()[0], "DiskSize": cfg.system_disk_gb},
                 VirtualPrivateCloud={"VpcId": st.vpc_id, "SubnetId": st.vswitch_id},
                 InternetAccessible={"InternetChargeType": CHARGE, "InternetMaxBandwidthOut": 0,
                                     "PublicIpAssigned": False},

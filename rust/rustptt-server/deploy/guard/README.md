@@ -181,6 +181,7 @@ docker compose run --rm rustptt-guard pause japan
 
 重建時看守會先依 `spot_types` 依序嘗試搶佔式（某個機型沒庫存或在該可用區不能開，就換下一個），全部失敗才改開按量付費
 （`payg_types`），並發 Telegram 通知；按量付費也全部失敗就發「重建失敗」，下一輪再試。
+`disk_category` 可以依序寫好幾種系統碟（例如 `cloud_essd_entry cloud_efficiency`）：機型不收某種系統碟就換下一種再試，全部不收才換下一個機型。經濟型 `ecs.e-*` 只收 ESSD（`cloud_essd_entry` 最便宜），t5／t6 只收 `cloud_efficiency`。騰訊雲站點只用第一種。
 按量付費實例開著時，看守視為正常（`ok`），**不會**自己換回搶佔式。要手動換回：
 
 1. `docker compose run --rm rustptt-guard pause japan`
