@@ -63,11 +63,16 @@ def fetch_bundle(version, arch, cache_dir, http_get=http_get) -> Path:
     return path
 
 
-def prune_cache(cache, cfg, data_dir) -> None:
-    """Keep in the COS cache only what the next rebuild needs: the configured server bundle and the APK the
-    NAS copy holds. Never raises: a prune that fails only leaves old files for the next one."""
+def prune_cache(cache, cfg, data_dir, st=None, run=subprocess.run) -> None:
+    """Keep in the cache only what the next rebuild needs: the configured server bundle and the APK the
+    NAS copy holds. Never raises: a prune that fails only leaves old files for the next one. An OSS cache
+    (`nas_upload` False) is listed and pruned by the server `st` points at, so without one it is left alone."""
     if not cache:
         return
+    if not getattr(cache, "nas_upload", True):
+        if not (st and st.eip_ip):
+            return
+        cache.through(run, ssh_opts(cfg, data_dir), f"{cfg.ssh_user}@{st.eip_ip}")
     from . import ota_mirror  # ota_mirror imports this module lazily too
     site = Path(data_dir) / cfg.name
     keep = []
@@ -80,7 +85,7 @@ def prune_cache(cache, cfg, data_dir) -> None:
     try:
         cache.prune(keep)
     except CloudError as e:
-        log.warning("%s: COS cache not pruned: %s", cfg.name, e.code)
+        log.warning("%s: cache not pruned: %s", cfg.name, e.code)
 
 
 def ssh_opts(cfg, data_dir) -> list:
@@ -101,9 +106,10 @@ def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S
     where it stopped, in this call or a later one: the link from the NAS to a mainland VPS was measured at
     ~17 KB/s (2026-12-20), so a 15 MB bundle takes about 15 minutes. Done when the remote sha256 matches.
 
-    With a `cache` (cos.Cache, same region as the VPS) the file goes NAS -> bucket over global acceleration
-    (unless it is there already) and the server pulls it over the intranet: seconds, not minutes. Only when that
-    fails does it go the slow way, and then the server copies it into the bucket for next time. The object is
+    With a `cache` (cos.Cache or oss.Cache, same region as the VPS) the server pulls the file over the
+    intranet: seconds, not minutes. A COS cache is first filled from the NAS over global acceleration (unless the
+    file is there already); an OSS one cannot be (`nas_upload` False). When the pull fails the file goes the slow
+    way, and then the server copies it into the bucket for next time. The object is
     named by the sha256 and `cache_name` (default: the local file's name)."""
     local = Path(local)
     data = local.read_bytes()
@@ -124,21 +130,21 @@ def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S
     key = cos.object_key(digest, cache_name or local.name)
     if cache and not there():
         try:
-            if not cache.has(key):
+            if getattr(cache, "nas_upload", True) and not cache.has(key):
                 started = time.time()
                 cache.upload(key, local)
-                log.info("deploy: %s uploaded to the COS cache in %.0f s", local.name, time.time() - started)
+                log.info("deploy: %s uploaded to the cache in %.0f s", local.name, time.time() - started)
         except CloudError as e:
-            log.info("deploy: %s not uploaded to the COS cache: %s", local.name, e.code)
+            log.info("deploy: %s not uploaded to the cache: %s", local.name, e.code)
         rc = curl("GET", f"--create-dirs -o {q}.part && mv -f {q}.part {q} || {{ rm -f {q}.part; exit 1; }}")
         if rc == 0 and there():
-            log.info("deploy: %s pulled from the COS cache (%d bytes)", local.name, len(data))
+            log.info("deploy: %s pulled from the cache (%d bytes)", local.name, len(data))
             return
-        log.info("deploy: %s not in the COS cache (rc=%d), sending it the slow way", local.name, rc)
+        log.info("deploy: %s not in the cache (rc=%d), sending it the slow way", local.name, rc)
     _push(ssh, there, local, data, q, attempt_s, attempts)
     if cache:
         rc = curl("PUT", f"-T {q} -o /dev/null")
-        log.info("deploy: %s %s the COS cache", local.name, "copied into" if rc == 0 else f"(rc={rc}) not copied into")
+        log.info("deploy: %s %s the cache", local.name, "copied into" if rc == 0 else f"(rc={rc}) not copied into")
 
 
 def _push(ssh, there, local, data, q, attempt_s, attempts):

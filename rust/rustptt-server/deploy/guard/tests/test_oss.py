@@ -70,14 +70,50 @@ class OssTest(unittest.TestCase):
         with self.assertRaises(CloudError):
             cache(Opener(HEAD=404, PUT=403)).ensure()  # e.g. OSS not activated: UserDisable
 
-    def test_upload_failure_is_an_error(self):
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "f"
-            f.write_bytes(b"data")
-            with self.assertRaises(CloudError):
-                cache(Opener(PUT=403)).upload("k", f)
+    def test_the_nas_never_uploads_objects(self):
+        self.assertFalse(oss.Cache.nas_upload)
+        self.assertFalse(hasattr(oss.Cache, "upload"))
+
+    def test_a_listing_url_signs_its_query(self):
+        c = cache(Opener())
+        u1 = urllib.parse.urlparse(c.url("GET", "", query={"list-type": "2", "prefix": "rustptt-guard/"}))
+        u2 = urllib.parse.urlparse(c.url("GET", "", query={"list-type": "2", "prefix": "other/"}))
+        self.assertEqual(u1.path, "/")
+        q = urllib.parse.parse_qs(u1.query)
+        self.assertEqual((q["list-type"], q["prefix"]), (["2"], ["rustptt-guard/"]))
+        self.assertNotEqual(q["x-oss-signature"], urllib.parse.parse_qs(u2.query)["x-oss-signature"])
+
+    def test_relayed_requests_run_on_the_server_and_keep_the_url_off_the_command_line(self):
+        listing = ('<?xml version="1.0"?><ListBucketResult>'
+                   '<Contents><Key>rustptt-guard/aaa-old.tar.gz</Key></Contents>'
+                   '<Contents><Key>rustptt-guard/bbb-new.tar.gz</Key></Contents></ListBucketResult>')
+        calls = []
+
+        def run(argv, input, capture_output, text, timeout):
+            calls.append((argv, input))
+            cmd = argv[-1]
+            if " -I " in cmd:
+                out = "\n404"
+            elif "-X GET" in cmd:
+                out = listing + "\n200"
+            else:
+                out = "\n204"
+            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+        o = Opener()
+        c = cache(o).through(run, ["-i", "key"], "root@1.2.3.4")
+        self.assertFalse(c.has("rustptt-guard/x"))
+        self.assertEqual(c.prune(["rustptt-guard/bbb-new.tar.gz"]), ["rustptt-guard/aaa-old.tar.gz"])
+        self.assertEqual(o.seen, [])  # nothing went over the public endpoint
+        self.assertEqual([a[:4] for a, _ in calls], [["ssh", "-i", "key", "root@1.2.3.4"]] * 3)
+        self.assertTrue(all("x-oss-signature" not in a[-1] and "internal.aliyuncs.com" in i for a, i in calls))
+        self.assertIn("-X DELETE", calls[2][0][-1])
+        self.assertIn("/rustptt-guard/aaa-old.tar.gz?", calls[2][1])
+
+    def test_a_relay_failure_is_an_error(self):
+        def run(argv, **kw):
+            return types.SimpleNamespace(returncode=255, stdout="", stderr="ssh: connect")
+        with self.assertRaises(CloudError):
+            cache(Opener()).through(run, [], "root@h").has("k")
 
     def test_prune_keeps_only_what_is_asked_for(self):
         listing = (b'<?xml version="1.0"?><ListBucketResult xmlns="http://doc.oss-cn-hangzhou.aliyuncs.com">'

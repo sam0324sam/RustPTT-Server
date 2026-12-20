@@ -85,7 +85,7 @@ def _up(cfg, secrets, data_dir, cloud, notifier, run, http_get, ping, sleep):
         st.deployed_instance_id, st.create_nonce = st.instance_id, ""  # the next rebuild gets a fresh ClientToken
         save()
         apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run, cache=cache)
-        deploy.prune_cache(cache, cfg, data_dir)
+        deploy.prune_cache(cache, cfg, data_dir, st, run)
     except Exception as e:
         notifier.send(f"up-{cfg.name}-failed", f"RustPTT {cfg.name} 建置失敗（第 {at[0]}/{UP_STEPS} 步）："
                       f"{type(e).__name__}: {str(e)[:200]}", dedupe_s=0)

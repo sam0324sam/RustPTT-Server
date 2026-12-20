@@ -2,7 +2,12 @@
 
 The link from the NAS to a Zhangjiakou VPS ran at ~110-235 KB/s (2026-12-20), so the 14.6 MB server bundle
 alone took 62-131 s of a rebuild. An ECS reads OSS in its own region over the intranet endpoint for free and
-fast, so the NAS puts each file into the bucket once, ahead of time, and every rebuild pulls it from there.
+fast, so every rebuild pulls the files from there.
+
+A mainland bucket refuses object requests on the public endpoint ("PublicEndpointForbidden", measured
+2026-12-20; only a bound, ICP-filed domain would do), so the NAS only manages the bucket (HEAD, create). A
+file gets in when a deploy has sent it to the server the slow way: the server copies it into the bucket over
+the intranet. Looking up, listing and deleting objects also go through the server (`through`).
 
 One private bucket per site. The VPS never holds a key: it gets a presigned URL for one object, valid for a
 few minutes, over ssh stdin (never on a command line), and the URL never goes to a log. Objects are named by
@@ -14,18 +19,18 @@ import hashlib
 import hmac
 import logging
 import socket
+import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from xml.etree import ElementTree
 
 from .cloud import CloudError
 from .cos import PREFIX, URL_TTL, bucket_name, object_key  # noqa: F401 -- same naming as the COS cache
 
 log = logging.getLogger("rustptt_guard")
-UPLOAD_S = 900  # one upload from the NAS over the border link; 15 MB took 62-131 s over ssh
+RELAY_S = 60  # one object request made by the server over the intranet
 SECRET_ENV = ("ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET")
 ALGO = "OSS4-HMAC-SHA256"
 UNSIGNED = "UNSIGNED-PAYLOAD"
@@ -67,8 +72,11 @@ def string_to_sign(stamp, scope, creq) -> str:
 
 
 class Cache:
+    nas_upload = False  # see the module doc: objects only move between the server and the bucket
+
     def __init__(self, bucket, region, env, opener=_urlopen, clock=time.time):
         self.bucket, self.region, self.env, self.opener, self.clock = bucket, region, env, opener, clock
+        self.relay = None  # (run, ssh options, target) once object requests go through the server
         self.host = f"{bucket}.oss-{region}.aliyuncs.com"  # how the NAS reaches it
         self.internal_host = f"{bucket}.oss-{region}-internal.aliyuncs.com"  # how the VPS pulls, free of charge
 
@@ -79,22 +87,31 @@ class Cache:
         t = datetime.datetime.fromtimestamp(int(self.clock()), datetime.timezone.utc)
         return t.strftime("%Y%m%dT%H%M%SZ"), t.strftime("%Y%m%d")
 
-    def url(self, method, key, ttl=URL_TTL, host=None) -> str:
-        """A presigned URL for one object; by default on the intranet endpoint, for the VPS."""
+    def through(self, run, opts, target):
+        """Make object requests from the server `target` (ssh), over the intranet."""
+        self.relay = (run, list(opts), target)
+        return self
+
+    def url(self, method, key, ttl=URL_TTL, host=None, query=None) -> str:
+        """A presigned URL for one object (or, with key "" and a `query`, the bucket); by default on the
+        intranet endpoint, for the VPS."""
         ak, sk = self._creds()
         stamp, day = self._stamp()
         scope = f"{day}/{self.region}/oss/aliyun_v4_request"
-        query = {"x-oss-credential": f"{ak}/{scope}", "x-oss-date": stamp, "x-oss-expires": str(ttl),
-                 "x-oss-signature-version": ALGO}
+        query = {**(query or {}), "x-oss-credential": f"{ak}/{scope}", "x-oss-date": stamp,
+                 "x-oss-expires": str(ttl), "x-oss-signature-version": ALGO}
         creq = canonical_request(method, self.bucket, key, query, {})
         sig = hmac.new(signing_key(sk, day, self.region), string_to_sign(stamp, scope, creq).encode(),
                        hashlib.sha256).hexdigest()
         query["x-oss-signature"] = sig
-        qs = "&".join(f"{_q(k)}={_q(v)}" for k, v in query.items())
+        qs = "&".join(f"{_q(k)}={_q(v)}" if v != "" else _q(k) for k, v in query.items())
         return f"https://{host or self.internal_host}/{_q(key, safe='-_.~/')}?{qs}"
 
     def _call(self, method, key="", query=None, body=None, timeout=60, headers=None):
-        """(status, body) of a request signed in the Authorization header, on the public endpoint."""
+        """(status, body) of a request: from the server when `through` was called, else signed in the
+        Authorization header on the public endpoint."""
+        if self.relay and body is None:
+            return self._relayed(method, key, query or {})
         ak, sk = self._creds()
         stamp, day = self._stamp()
         scope = f"{day}/{self.region}/oss/aliyun_v4_request"
@@ -119,6 +136,23 @@ class Cache:
                 return e.code, b""
         except (urllib.error.URLError, socket.timeout, OSError) as e:
             raise CloudError("OssUnreachable", f"{self.bucket}: {type(e).__name__}") from None
+
+    def _relayed(self, method, key, query):
+        """The server makes the request with curl; the presigned URL goes over ssh stdin, never onto a
+        command line or into a log."""
+        run, opts, target = self.relay
+        url = self.url(method, key, query=query)
+        out = "-I -o /dev/null" if method == "HEAD" else f"-X {method}"
+        cmd = f"curl -sS --max-time {RELAY_S} -K - {out} -w '\\n%{{http_code}}'"
+        try:
+            r = run(["ssh", *opts, target, cmd], input=f'url = "{url}"\n', capture_output=True, text=True,
+                    timeout=RELAY_S + 30)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise CloudError("OssUnreachable", f"{self.bucket}: via the server: {type(e).__name__}") from None
+        body, _, code = (r.stdout or "").rpartition("\n")
+        if r.returncode != 0 or not code.strip().isdigit():
+            raise CloudError("OssUnreachable", f"{self.bucket}: via the server: curl rc={r.returncode}")
+        return int(code), body.encode()
 
     def _request(self, method, key="", query=None, body=None, timeout=60) -> int:
         return self._call(method, key, query, body, timeout)[0]
@@ -161,13 +195,6 @@ class Cache:
         if gone:
             log.info("cache: removed %d old file(s) from %s", len(gone), self.bucket)
         return gone
-
-    def upload(self, key, local) -> None:
-        """NAS -> bucket over the public endpoint; done ahead of a rebuild, so its speed does not count."""
-        data = Path(local).read_bytes()
-        status = self._request("PUT", key, body=data, timeout=UPLOAD_S)
-        if status != 200:
-            raise CloudError("OssUpload", f"{Path(local).name}: HTTP {status}")
 
 
 def account_id(cloud) -> str:

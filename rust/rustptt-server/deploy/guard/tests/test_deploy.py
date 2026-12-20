@@ -4,6 +4,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -261,6 +262,17 @@ class FakeCache:
         self.link.bucket[key] = Path(local).read_bytes()
 
 
+class OssLikeCache(FakeCache):
+    """A cache the NAS cannot put objects into (oss.Cache): only the server fills it."""
+    nas_upload = False
+
+    def has(self, key):
+        raise AssertionError("the NAS must not look objects up")
+
+    def upload(self, key, local):
+        raise AssertionError("the NAS must not upload")
+
+
 class PushThroughCacheTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -304,6 +316,37 @@ class PushThroughCacheTest(unittest.TestCase):
         deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=FakeCache(link))
         self.assertEqual(link.file, self.f.read_bytes())
         self.assertEqual(link.bucket[self.key], self.f.read_bytes())  # and the bad copy is replaced
+
+    def test_an_oss_cache_is_filled_by_the_server_and_then_used(self):
+        link = SlowLink(per_try=4000)
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=OssLikeCache(link))
+        self.assertEqual(link.sent, [10240, 6240, 2240])  # first time: the slow way...
+        self.assertEqual(link.bucket[self.key], self.f.read_bytes())  # ...and the server fills the bucket
+        link.file, link.sent = b"", []
+        deploy.push_resumable(link, [], "root@h", self.f, "cache/b.tar.gz", cache=OssLikeCache(link))
+        self.assertEqual((link.file, link.sent), (self.f.read_bytes(), []))  # next time: from the bucket
+
+    def test_an_oss_cache_is_pruned_through_the_server_or_not_at_all(self):
+        class C:
+            nas_upload, pruned, via = False, None, None
+
+            def through(self, run, opts, target):
+                self.via = target
+                return self
+
+            def prune(self, keep):
+                self.pruned = keep
+        cfg = SiteConfig(name="s1", region="cn-x", zone="cn-x-a", server_version="1.0.0")
+        site = Path(self.tmp.name) / "s1" / "bundles"
+        site.mkdir(parents=True)
+        (site / f"rustptt-server-1.0.0-linux-{cfg.arch}.tar.gz").write_bytes(b"b")
+        c = C()
+        deploy.prune_cache(c, cfg, self.tmp.name)  # no server to ask: left alone
+        self.assertIsNone(c.pruned)
+        st = types.SimpleNamespace(eip_ip="1.2.3.4")
+        deploy.prune_cache(c, cfg, self.tmp.name, st, run=lambda *a, **k: None)
+        self.assertEqual(c.via, f"{cfg.ssh_user}@1.2.3.4")
+        self.assertEqual(len(c.pruned), 1)
 
     def test_the_presigned_url_never_reaches_a_command_line(self):
         link = SlowLink(per_try=10**6)
