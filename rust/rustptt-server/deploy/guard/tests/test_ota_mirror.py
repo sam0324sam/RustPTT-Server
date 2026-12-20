@@ -34,6 +34,9 @@ class Remote:
         ok = lambda out="": CompletedProcess(argv, 0, out, "")
         if argv[0] == "scp":
             src, dst = argv[-2], argv[-1]
+            if ":" in dst and not dst.endswith("/"):  # upload of one file to a full remote path
+                self.files[dst.split(":", 1)[1]] = Path(src).read_bytes()
+                return ok()
             if ":" in dst:  # upload: every local file before the target goes into the remote dir
                 rdir = dst.split(":", 1)[1].rstrip("/")
                 for f in argv[1:-1]:
@@ -71,6 +74,8 @@ class Remote:
                 return CompletedProcess(argv, 3, "", "")
             return CompletedProcess(argv, 4 if f"{DIR}/latest.json" in self.files else 0, "", "")
         if "install -o rustptt-ota" in cmd:
+            if not self.account:
+                return CompletedProcess(argv, 1, "", "invalid user")
             for n in ("latest.apk", "latest.json"):
                 if f"{UP}/{n}" in self.files:
                     self.files[f"{DIR}/{n}"] = self.files[f"{UP}/{n}"]
@@ -175,6 +180,86 @@ class MirrorTest(unittest.TestCase):
         remote = Remote()
         self.assertEqual(self.restore(remote), "none")
         self.assertEqual(remote.calls, [])
+
+
+class Router:
+    """ssh/scp to the ota_source goes to `source`, everything else to `site`."""
+    def __init__(self, source, site):
+        self.source, self.site = source, site
+
+    def __call__(self, argv, **kw):
+        to_source = any(a == SRC or a.startswith(SRC + ":") for a in argv)
+        return (self.source if to_source else self.site)(argv, **kw)
+
+
+SRC = "root@192.0.2.7"
+APK2 = b"PK\x03\x04 a newer apk"
+
+
+class FollowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name)
+        self.cfg = SiteConfig(name="s1", region="cn-x", zone="cn-x-a", server_version="1.0.0",
+                              spot_types=["t1"], payg_types=["t1"], ota_source=SRC)
+        self.st = store.SiteState(eip_ip="203.0.113.5")
+        self.now = 10_000.0
+        self.local = self.data / "s1" / "ota"
+        self.local.mkdir(parents=True)
+        (self.local / "latest.apk").write_bytes(APK)
+        (self.local / "latest.json").write_text(meta(APK))
+        self.site = Remote({f"{DIR}/latest.json": meta(APK).encode(), f"{DIR}/latest.apk": APK})
+
+    def follow(self, source, cache=None):
+        return ota_mirror.follow(self.cfg, self.st, self.data, run=Router(source, self.site),
+                                 clock=lambda: self.now, cache=cache)
+
+    def newer(self, apk=APK2, version=3071690):
+        return Remote({f"{DIR}/latest.json": meta(apk, version).encode(), f"{DIR}/latest.apk": APK2})
+
+    def test_a_new_apk_on_the_source_is_offered_by_the_site(self):
+        self.assertEqual(self.follow(self.newer()), "updated")
+        self.assertEqual(self.site.files[f"{DIR}/latest.apk"], APK2)
+        self.assertEqual(json.loads(self.site.files[f"{DIR}/latest.json"])["version_code"], 3071690)
+        self.assertEqual((self.local / "latest.apk").read_bytes(), APK2)
+        self.assertEqual(sorted(p.name for p in self.local.iterdir()), [".followed", "latest.apk", "latest.json"])
+        cached = [k for k in self.site.files if k.startswith("rustptt-guard-cache/")]
+        self.assertIn(f"rm -rf {UP} {cached[0]}", self.site.calls[-1][-1])  # the VPS cache is emptied again
+
+    def test_nothing_moves_when_the_source_offers_the_same_apk(self):
+        same = Remote({f"{DIR}/latest.json": meta(APK).encode(), f"{DIR}/latest.apk": APK})
+        self.assertEqual(self.follow(same), "same")
+        self.assertEqual(self.site.calls, [])
+
+    def test_an_older_apk_on_the_source_is_ignored(self):
+        self.assertEqual(self.follow(self.newer(version=3071600)), "older")
+        self.assertEqual(self.site.files[f"{DIR}/latest.apk"], APK)
+
+    def test_looks_at_most_once_a_minute(self):
+        self.assertEqual(self.follow(self.newer()), "updated")
+        self.assertEqual(self.follow(self.newer()), "skip")
+
+    def test_a_damaged_download_is_not_sent(self):
+        bad = Remote({f"{DIR}/latest.json": meta(APK2, 3071690).encode(), f"{DIR}/latest.apk": b"garbage"})
+        self.assertEqual(self.follow(bad), "mismatch")
+        self.assertEqual(self.site.files[f"{DIR}/latest.apk"], APK)
+
+    def test_a_failed_install_keeps_the_old_copy_for_another_try(self):
+        self.site.account = False
+        with self.assertRaises(RuntimeError):
+            self.follow(self.newer())
+        self.assertEqual((self.local / "latest.apk").read_bytes(), APK)
+        self.assertEqual(sorted(p.name for p in self.local.iterdir()), [".followed", "latest.apk", "latest.json"])
+
+    def test_the_cache_is_made_only_when_there_is_something_to_send(self):
+        made = []
+        same = Remote({f"{DIR}/latest.json": meta(APK).encode(), f"{DIR}/latest.apk": APK})
+        self.follow(same, cache=lambda: made.append(1))
+        self.assertEqual(made, [])
+        self.now += 120
+        self.follow(self.newer(), cache=lambda: made.append(1))
+        self.assertEqual(made, [1])
 
 
 class WatchRestoresTest(unittest.TestCase):

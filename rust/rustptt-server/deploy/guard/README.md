@@ -88,6 +88,20 @@ server_version = <伺服器版本>
 費用：存儲幾十 MB 每月不到 0.01 元；全球加速上傳每 GB 約 0.5 元起（一次部署不到 0.02 元）；內網下載免費。
 旅程結束、釋放資源時，這個儲存桶可以在 COS 主控台一起刪掉。
 
+舊檔不會累積：每次部署、重建或送出新 APK 之後，儲存桶只留「設定的伺服器版本」和「目前的 APK」兩個檔案，其餘刪掉；
+NAS 的 `data/<站點>/bundles/` 只留設定的版本；機器上的 `~/rustptt-guard-cache/` 裝完就清掉 APK、只留目前的安裝包。
+
+**APK 跟著家裡的伺服器走（`ota_source`）。** CI 推 APK 到大陸機器一樣要跨境（7 MB 約 7 分鐘），所以讓 CI 只推家裡的伺服器，
+大陸站點設定：
+
+```ini
+ota_source = root@192.168.31.7
+```
+
+並把能登入那台的金鑰放在 `data/<站點>/ota_source/key`、主機金鑰放在 `data/<站點>/ota_source/known_hosts`。
+看守每分鐘看一次那台的 `latest.json`（區網，很便宜）；版本變新就複製過來，經儲存桶送到站點的機器，
+Telegram 通知「已提供新版 APK …」。版本號比站點現有的舊就不動，送失敗下一分鐘再試。
+
 ## 3. 放入身分種子
 
 身分種子是測試機上 `/var/lib/rustptt-server/rustptt-server.json` 的複本（含 TLS 憑證與頻道樹，

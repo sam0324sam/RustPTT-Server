@@ -28,6 +28,7 @@ class SiteConfig:
     authorized_keys: list = field(default_factory=list)
     ota_keys: list = field(default_factory=list)
     spot_max_price: str | None = None  # tencent only: the spot bid; unset means the type's pay-as-you-go price
+    ota_source: str | None = None  # user@host of a server on the NAS's LAN whose APK this site follows
 
 
 PROVIDERS = ("aliyun", "tencent")
@@ -45,7 +46,7 @@ TENCENT_DEFAULTS = {
 
 _LISTS = ("spot_types", "payg_types")
 _INTS = ("system_disk_gb", "eip_bandwidth_mbps", "port")
-_STRS = ("image_id", "image_name_pattern", "disk_category", "ssh_user", "arch", "spot_max_price")
+_STRS = ("image_id", "image_name_pattern", "disk_category", "ssh_user", "arch", "spot_max_price", "ota_source")
 
 
 def _keys(path: Path) -> list:

@@ -63,6 +63,32 @@ class DeployTest(unittest.TestCase):
             deploy.fetch_bundle("1.0.0", "x86_64", cache2, http_get=release(digest="sha256:" + "0" * 64).__getitem__)
         self.assertEqual(list(cache2.glob("*.tar.gz")), [])  # nothing bad is kept
 
+    def test_only_the_configured_bundle_is_kept_on_the_nas(self):
+        cache = self.dir / "cache"
+        cache.mkdir()
+        old = cache / "rustptt-server-0.9.0-linux-x86_64.tar.gz"
+        old.write_bytes(b"old")
+        deploy.fetch_bundle("1.0.0", "x86_64", cache, http_get=release().__getitem__)
+        self.assertEqual([p.name for p in cache.iterdir()], [NAME + ".tar.gz"])
+
+    def test_prune_cache_keeps_the_current_bundle_and_apk(self):
+        site = self.dir / "s1"
+        (site / "bundles").mkdir()
+        (site / "bundles" / f"{NAME}.tar.gz").write_bytes(BUNDLE)
+        (site / "ota").mkdir()
+        apk = b"PK apk"
+        (site / "ota" / "latest.json").write_text(json.dumps(
+            {"version_code": 1, "version_name": "x", "size": len(apk), "sha256": hashlib.sha256(apk).hexdigest()}))
+
+        class C:
+            def prune(self, keep):
+                self.keep = sorted(keep)
+        c = C()
+        deploy.prune_cache(c, self.cfg, self.dir)
+        self.assertEqual(c.keep, sorted([cos.object_key(hashlib.sha256(BUNDLE).hexdigest(), f"{NAME}.tar.gz"),
+                                         cos.object_key(hashlib.sha256(apk).hexdigest(), "latest.apk")]))
+        deploy.prune_cache(None, self.cfg, self.dir)  # no cache: nothing to do
+
     def test_bundle_without_digest_rejected(self):
         with self.assertRaises(deploy.DeployError):
             deploy.fetch_bundle("1.0.0", "x86_64", self.dir / "c", http_get=release(digest="none").__getitem__)

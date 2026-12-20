@@ -94,6 +94,28 @@ class CosTest(unittest.TestCase):
         self.assertEqual(c.bucket, "rustptt-beijing-1250000000")
         self.assertEqual([m for m, _, _ in o.seen], ["HEAD", "PUT", "PUT"])
 
+    def test_prune_keeps_only_what_is_asked_for(self):
+        listing = (b'<?xml version="1.0"?><ListBucketResult xmlns="http://www.qcloud.com/document/product/436/7751">'
+                   b'<Contents><Key>rustptt-guard/aaa-rustptt-server-0.1.1-linux-x86_64.tar.gz</Key></Contents>'
+                   b'<Contents><Key>rustptt-guard/bbb-rustptt-server-0.1.2-linux-x86_64.tar.gz</Key></Contents>'
+                   b'<Contents><Key>rustptt-guard/ccc-latest.apk</Key></Contents>'
+                   b'<Contents><Key>rustptt-guard/ddd-latest.apk</Key></Contents></ListBucketResult>')
+        seen = []
+
+        def opener(req, timeout):
+            seen.append((req.get_method(), urllib.parse.urlparse(req.full_url).path))
+            return (200, listing) if req.get_method() == "GET" else (204, b"")
+        gone = cache(opener).prune({"rustptt-guard/bbb-rustptt-server-0.1.2-linux-x86_64.tar.gz",
+                                    "rustptt-guard/ddd-latest.apk"})
+        self.assertEqual(gone, ["rustptt-guard/aaa-rustptt-server-0.1.1-linux-x86_64.tar.gz",
+                                "rustptt-guard/ccc-latest.apk"])
+        self.assertEqual([m for m, _ in seen], ["GET", "DELETE", "DELETE"])
+
+    def test_prune_with_nothing_to_keep_deletes_nothing(self):
+        o = Opener()
+        self.assertEqual(cache(o).prune(set()), [])
+        self.assertEqual(o.seen, [])
+
     def test_upload_goes_over_acceleration_and_has_looks_at_the_object(self):
         o = Opener(HEAD=404, PUT=200)
         c = cache(o)

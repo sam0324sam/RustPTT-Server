@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from xml.etree import ElementTree
 
 from .cloud import CloudError
 from .tencent import SECRET_ENV, _urlopen
@@ -71,17 +72,20 @@ class Cache:
         path = "/" + key
         return f"https://{host or self.host}{urllib.parse.quote(path)}?{self._sign(method, path, ttl)}"
 
-    def _request(self, method, path="/", query="", body=None, timeout=60, host=None):
-        """The HTTP status of a signed request; the query string is not part of the signature."""
+    def _call(self, method, path="/", query="", body=None, timeout=60, host=None):
+        """(status, body) of a signed request; the query string is not part of the signature."""
         data = body if body is not None else (b"" if method == "PUT" else None)
         req = urllib.request.Request(f"https://{host or self.host}{urllib.parse.quote(path)}{query}", method=method,
                                      data=data, headers={"Authorization": self._sign(method, path, 300 + timeout)})
         try:
-            return self.opener(req, timeout)[0]
+            return self.opener(req, timeout)
         except urllib.error.HTTPError as e:
-            return e.code
+            return e.code, b""
         except (urllib.error.URLError, socket.timeout, OSError) as e:
             raise CloudError("CosUnreachable", f"{self.bucket}: {type(e).__name__}") from None
+
+    def _request(self, method, path="/", query="", body=None, timeout=60, host=None) -> int:
+        return self._call(method, path, query, body, timeout, host)[0]
 
     def ensure(self) -> None:
         """The bucket exists, is ours (created private if missing) and takes accelerated uploads."""
@@ -100,6 +104,30 @@ class Cache:
 
     def has(self, key) -> bool:
         return self._request("HEAD", "/" + key) == 200
+
+    def keys(self) -> list:
+        """Every object under PREFIX (the cache holds a handful, far below one 1000-key page)."""
+        status, body = self._call("GET", query="?" + urllib.parse.urlencode({"prefix": PREFIX, "max-keys": "1000"}))
+        if status != 200:
+            raise CloudError("CosList", f"{self.bucket}: HTTP {status}")
+        root = ElementTree.fromstring(body)
+        ns = root.tag[:root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+        return [k.text for k in root.iter(f"{ns}Key") if k.text and k.text.startswith(PREFIX)]
+
+    def prune(self, keep) -> list:
+        """Delete every cached object not in `keep`, so files do not pile up release after release. Returns the
+        keys deleted. Nothing is deleted when `keep` is empty: that would mean the caller lost track."""
+        keep = set(keep)
+        if not keep:
+            return []
+        gone = [k for k in self.keys() if k not in keep]
+        for k in gone:
+            status = self._request("DELETE", "/" + k)
+            if status not in (200, 204):
+                raise CloudError("CosDelete", f"{k}: HTTP {status}")
+        if gone:
+            log.info("cache: removed %d old file(s) from %s", len(gone), self.bucket)
+        return gone
 
     def upload(self, key, local) -> None:
         """NAS -> bucket over global acceleration (~700 KB/s against ~11 KB/s plain, 2026-12-20)."""

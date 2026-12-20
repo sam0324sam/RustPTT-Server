@@ -71,6 +71,18 @@ def _reconcile(cloud, cfg, st, notifier, data_dir, clock, sleep, run, http_get, 
         if status not in ("Running", "Stopped"):  # Pending, Starting, Stopping...: let it settle
             return "wait"
         if status == "Running" and st.instance_id == st.deployed_instance_id:
+            if cfg.ota_source:
+                cache = []  # made at most once, and only when there is an APK to send
+
+                def get_cache():
+                    if not cache:
+                        cache.append(providers.cache(cfg, cloud))
+                    return cache[0]
+                if ota_mirror.follow_quietly(cfg, st, data_dir, run=run, clock=clock, cache=get_cache) == "updated":
+                    notifier.send(f"apk-{name}-{ota_mirror.describe(data_dir, name)}",
+                                  f"RustPTT {name} 已提供新版 APK {ota_mirror.describe(data_dir, name)}，"
+                                  f"對講機可按「立即檢查更新」", dedupe_s=0)
+                    deploy.prune_cache(get_cache(), cfg, data_dir)
             ota_mirror.mirror_quietly(cfg, st, data_dir, run=run, clock=clock)
             return "ok"
         if not st.eip_id or not st.eip_ip:  # state lost: the tags find everything again
@@ -130,6 +142,7 @@ def _deploy(cloud, cfg, st, secrets, notifier, data_dir, clock, sleep, run, http
     st.rebuild_started = 0.0
     save()
     apk = ota_mirror.restore_quietly(cfg, st, data_dir, run=run, cache=cache)
+    deploy.prune_cache(cache, cfg, data_dir)
     notifier.send(f"rebuilt-{cfg.name}", f"RustPTT {cfg.name} 重建 3/3 重建成功 ✅\n"
                   f"對講機連線位址：{st.eip_ip}:{cfg.port}\n{st.instance_type} ({st.billing}){took}"
                   + (f"\nAPK 已補回 {apk}" if apk else ""), dedupe_s=0)

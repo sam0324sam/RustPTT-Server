@@ -51,14 +51,36 @@ def fetch_bundle(version, arch, cache_dir, http_get=http_get) -> Path:
     def ok(data):
         return hashlib.sha256(data).hexdigest() == digest[len("sha256:"):]
 
-    if path.exists() and ok(path.read_bytes()):
-        return path
-    data = http_get(asset["browser_download_url"])
-    if not ok(data):
-        raise DeployError(f"{name}: sha256 does not match the release digest")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    if not (path.exists() and ok(path.read_bytes())):
+        data = http_get(asset["browser_download_url"])
+        if not ok(data):
+            raise DeployError(f"{name}: sha256 does not match the release digest")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    for old in path.parent.glob("rustptt-server-*.tar.gz"):  # only the configured version is kept
+        if old != path:
+            old.unlink(missing_ok=True)
     return path
+
+
+def prune_cache(cache, cfg, data_dir) -> None:
+    """Keep in the COS cache only what the next rebuild needs: the configured server bundle and the APK the
+    NAS copy holds. Never raises: a prune that fails only leaves old files for the next one."""
+    if not cache:
+        return
+    from . import ota_mirror  # ota_mirror imports this module lazily too
+    site = Path(data_dir) / cfg.name
+    keep = []
+    bundle = site / "bundles" / f"rustptt-server-{cfg.server_version}-linux-{cfg.arch}.tar.gz"
+    if bundle.exists():
+        keep.append(cos.object_key(hashlib.sha256(bundle.read_bytes()).hexdigest(), bundle.name))
+    m = ota_mirror.copy_meta(data_dir, cfg.name)
+    if m:
+        keep.append(cos.object_key(m["sha256"], "latest.apk"))
+    try:
+        cache.prune(keep)
+    except CloudError as e:
+        log.warning("%s: COS cache not pruned: %s", cfg.name, e.code)
 
 
 def ssh_opts(cfg, data_dir) -> list:
@@ -74,14 +96,15 @@ def ssh_opts(cfg, data_dir) -> list:
 
 
 def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S, attempts=PUSH_ATTEMPTS,
-                   cache=None):
+                   cache=None, cache_name=None):
     """Copy `local` to `remote` (relative to the ssh user's home) so that a cut or timed-out transfer resumes
     where it stopped, in this call or a later one: the link from the NAS to a mainland VPS was measured at
     ~17 KB/s (2026-12-20), so a 15 MB bundle takes about 15 minutes. Done when the remote sha256 matches.
 
     With a `cache` (cos.Cache, same region as the VPS) the file goes NAS -> bucket over global acceleration
     (unless it is there already) and the server pulls it over the intranet: seconds, not minutes. Only when that
-    fails does it go the slow way, and then the server copies it into the bucket for next time."""
+    fails does it go the slow way, and then the server copies it into the bucket for next time. The object is
+    named by the sha256 and `cache_name` (default: the local file's name)."""
     local = Path(local)
     data = local.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
@@ -95,11 +118,11 @@ def push_resumable(run, opts, target, local, remote, *, attempt_s=PUSH_ATTEMPT_S
         return ssh(f"echo {digest}' '{q} | sha256sum -c --status", timeout=120).returncode == 0
 
     def curl(method, args):  # the presigned URL goes over stdin, never onto a command line or into a log
-        url = cache.url(method, cos.object_key(digest, local.name))
+        url = cache.url(method, key)
         return ssh(f"curl -fsS --max-time 300 -K - {args}", input=f'url = "{url}"\n', timeout=330).returncode
 
+    key = cos.object_key(digest, cache_name or local.name)
     if cache and not there():
-        key = cos.object_key(digest, local.name)
         try:
             if not cache.has(key):
                 started = time.time()
