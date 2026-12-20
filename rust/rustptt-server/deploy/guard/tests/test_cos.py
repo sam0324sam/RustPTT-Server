@@ -77,9 +77,9 @@ class CosTest(unittest.TestCase):
         cfg = types.SimpleNamespace(name="beijing", region="ap-beijing", provider="tencent")
         self.assertIsNone(cos.for_site(Cloud(), cfg))
 
-    def test_only_tencent_sites_have_a_cache(self):
+    def test_an_aliyun_site_gets_an_oss_cache_or_none(self):
         cfg = types.SimpleNamespace(name="tokyo", region="ap-northeast-1", provider="aliyun")
-        self.assertIsNone(providers.cache(cfg, object()))
+        self.assertIsNone(providers.cache(cfg, object()))  # its cloud cannot even be asked: no cache, no crash
 
     def test_for_site_makes_the_bucket(self):
         class Cloud:
