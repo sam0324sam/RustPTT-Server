@@ -1,6 +1,6 @@
 [package]
 name = "rustptt-server"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 publish = false
 description = "Pure-Rust RustPTT voice server: the Mumble 1.2 protocol subset used by the RustPTT Android client"
