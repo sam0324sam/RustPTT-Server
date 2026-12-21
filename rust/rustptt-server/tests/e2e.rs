@@ -225,7 +225,7 @@ async fn keepalive_probe_is_answered_and_exempt_from_handshake_timeout() {
     let mut probe = connect_tls(srv.addr, &id).await;
     probe.send(MsgType::Ping, &mp::Ping { timestamp: Some(9), rustptt_probe: Some(true), ..Default::default() }).await;
     let r: mp::Ping = probe.expect_msg(MsgType::Ping).await;
-    assert_eq!((r.timestamp, r.rustptt_probe, r.rustptt_timeout_s), (Some(9), Some(true), Some(600)));
+    assert_eq!((r.timestamp, r.rustptt_probe, r.rustptt_timeout_s), (Some(9), Some(true), Some(900)));
 
     // A plain pending connection is dropped after the handshake timeout; the probe is not.
     let mut idle = connect_tls(srv.addr, &id).await;

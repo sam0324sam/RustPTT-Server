@@ -57,7 +57,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             bind: "0.0.0.0:64738".parse().unwrap(),
-            timeout: Duration::from_secs(600),
+            timeout: Duration::from_secs(900),
             handshake_timeout: Duration::from_secs(10),
             max_users: 100,
             bandwidth: 558_000,
@@ -166,6 +166,14 @@ mod tests {
         assert_eq!(cfg.bandwidth, 72000);
         assert_eq!(cfg.superuser_password.as_deref(), Some("pw"));
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn default_timeout_lets_the_cellular_heartbeat_reach_435s() {
+        // RustPTT caps its learned 4G standby heartbeat at (timeout - 30) / 2.
+        let t = Config::default().timeout.as_secs();
+        assert_eq!(t, 900);
+        assert_eq!((t - 30) / 2, 435);
     }
 
     #[test]

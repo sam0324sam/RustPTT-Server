@@ -13,9 +13,9 @@ RustPTT 用戶端在**行動網路**下改走「TCP 待機」：語音經既有 
 
 | 項目 | 值 |
 |---|---|
-| 用戶端行動網路心跳 | 120 秒起，自動學習最長 (`timeout` − 30) / 2 = **285 秒**（Wi-Fi 維持 45 秒、走 UDP） |
+| 用戶端行動網路心跳 | 120 秒起，自動學習最長 (`timeout` − 30) / 2 = **435 秒**（Wi-Fi 維持 45 秒、走 UDP） |
 | 用戶端判定斷線 | 連續 2 次 Ping 無回應 |
-| **伺服器 `timeout`** | **600 秒**（必須 ≥ 270） |
+| **伺服器 `timeout`** | **900 秒**（必須 ≥ 270） |
 
 ## 自動學習心跳
 
@@ -51,7 +51,7 @@ RustPTT 用戶端在**行動網路**下改走「TCP 待機」：語音經既有 
 - `src/murmur/Messages.cpp`、`Server.cpp/.h`、`src/Mumble.proto`：心跳探測連線（Ping 新增 `rustptt_probe`、`rustptt_timeout_s` 欄位）。
 - `auxiliary_files/mumble-server.ini`：說明 RustPTT 預設值與下限。
 
-若仍使用官方映像檔，也能靠 `MUMBLE_CONFIG_TIMEOUT=600` 得到相同的逾時行為，但沒有伺服器端降噪與心跳探測：RustPTT 收到的會是未降噪的聲音，4G 心跳固定 120 秒。
+若仍使用官方映像檔，也能靠 `MUMBLE_CONFIG_TIMEOUT=900` 得到相同的逾時行為，但沒有伺服器端降噪與心跳探測：RustPTT 收到的會是未降噪的聲音，4G 心跳固定 120 秒。
 
 ## 取捨
 
