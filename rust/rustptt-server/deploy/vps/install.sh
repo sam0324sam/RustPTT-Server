@@ -427,6 +427,28 @@ EOF
 fi
 chown root:root "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
+
+# Spot reclaim notice (src/spot.rs): on Aliyun or Tencent the server reads the instance metadata
+# and drops every client shortly before a spot instance is reclaimed, so radios on a long 4G
+# heartbeat start reconnecting at once. Detected on every run; elsewhere the setting is removed.
+metadata_answers() { # host path: 0 if http://host/path answers 200 within 3 s
+  local status
+  status=$(timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/80" && printf "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n" "$2" "$1" >&3 &&
+    head -c 12 <&3' _ "$1" "$2" 2>/dev/null) || true
+  [[ $status == "HTTP/1."[01]" 200" ]]
+}
+spot_url=
+if metadata_answers 100.100.100.200 /latest/meta-data/instance-id; then
+  spot_url=http://100.100.100.200/latest/meta-data/instance/spot/termination-time
+elif metadata_answers metadata.tencentyun.com /latest/meta-data/instance-id; then
+  spot_url=http://metadata.tencentyun.com/latest/meta-data/spot/termination-time
+fi
+tmp=$(mktemp "$ETC/.env.XXXXXX")
+grep -v '^RUSTPTT_SPOT_NOTICE_URL=' "$ENV_FILE" >"$tmp" || true
+[ -z "$spot_url" ] || printf 'RUSTPTT_SPOT_NOTICE_URL=%s\n' "$spot_url" >>"$tmp"
+chmod 0600 "$tmp"
+mv "$tmp" "$ENV_FILE"
+echo "spot reclaim notice: ${spot_url:-off (not on Aliyun or Tencent)}"
 if [ -n "$server_password" ]; then
   step "setting the server password"
   tmp=$(mktemp "$ETC/.env.XXXXXX")

@@ -47,6 +47,10 @@ pub struct Config {
     pub auth_ban: Duration,
     /// Concurrent pre-auth connections (handshake or probe) per IP key. Fixed.
     pub max_preauth_per_ip: usize,
+    /// The cloud's spot-reclaim notice (`RUSTPTT_SPOT_NOTICE_URL`, an `http://` instance-metadata
+    /// URL that answers 404 until the instance is about to be reclaimed, then its UTC reclaim time).
+    /// install.sh sets it on Aliyun and Tencent; `None` (unset or empty) turns the watch off.
+    pub spot_notice_url: Option<String>,
 }
 
 impl Default for Config {
@@ -74,6 +78,7 @@ impl Default for Config {
             auth_fail_window: Duration::from_secs(600),
             auth_ban: Duration::from_secs(300),
             max_preauth_per_ip: 8,
+            spot_notice_url: None,
         }
     }
 }
@@ -127,11 +132,16 @@ impl Config {
                 cfg.denoise = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
             } else if k == "RUSTPTT_DENOISE_WORKERS" {
                 cfg.denoise_workers = v.parse::<usize>()?.min(32);
+            } else if k == "RUSTPTT_SPOT_NOTICE_URL" {
+                cfg.spot_notice_url = Some(v).filter(|s| !s.trim().is_empty());
             }
         }
         cfg.ota_dir = ota_dir.unwrap_or_else(|| cfg.data_dir.join("ota"));
         cfg.bind = format!("{host}:{port}").parse()?;
         anyhow::ensure!(cfg.timeout >= Duration::from_secs(30), "timeout must be >= 30s");
+        if let Some(url) = &cfg.spot_notice_url {
+            anyhow::ensure!(crate::spot::Target::parse(url).is_some(), "RUSTPTT_SPOT_NOTICE_URL must be http://host[:port]/path");
+        }
         Ok(cfg)
     }
 }

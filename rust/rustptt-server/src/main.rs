@@ -1,4 +1,4 @@
-use rustptt_server::{net, sdnotify, watchdog};
+use rustptt_server::{net, sdnotify, spot, watchdog};
 use tracing_subscriber::EnvFilter;
 
 // tract allocates on every DPDFNet hop. musl's malloc halves denoise throughput in the
@@ -45,7 +45,8 @@ async fn main() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("request-log") {
         return request_log(&cfg, &args[1..]);
     }
-    let running = rustptt_server::start(cfg).await?;
+    let spot_target = cfg.spot_notice_url.as_deref().and_then(spot::Target::parse);
+    let mut running = rustptt_server::start(cfg).await?;
 
     // Under systemd (Type=notify): ready now, and a watchdog fed only while the server is healthy.
     notify("READY=1");
@@ -56,7 +57,39 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(watchdog::run(running.server.clone(), every, running.shutdown.clone()));
     }
 
-    shutdown_signal().await;
+    // A spot reclaim notice drops every client shortly before the machine goes (see spot.rs).
+    let reclaimed = async {
+        match spot_target {
+            Some(t) => tokio::spawn(spot::watch(t, running.shutdown.clone(), spot::Timing::default(), spot::now_ms))
+                .await
+                .ok()
+                .flatten(),
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        Some(at) = reclaimed => {
+            notify("STATUS=spot reclaim due: clients dropped, waiting for the machine to go");
+            if tokio::time::timeout(net::SHUTDOWN_WAIT, &mut running.join).await.is_err() {
+                tracing::warn!("state flush did not finish within {} s", net::SHUTDOWN_WAIT.as_secs());
+            }
+            // Stay up (no listener, so radios keep retrying elsewhere) until the machine is taken.
+            // Still here well past the reclaim time: it was not reclaimed, so let systemd restart us.
+            let left = (at - spot::now_ms()).max(0) as u64;
+            let wait = std::time::Duration::from_millis(left) + spot::RESTART_AFTER;
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = tokio::time::sleep(wait) => {
+                    tracing::error!("not reclaimed {} s after the notice time; exiting so the server starts again",
+                        spot::RESTART_AFTER.as_secs());
+                    std::process::exit(1);
+                }
+            }
+            notify("STOPPING=1");
+            return Ok(());
+        }
+    }
     tracing::info!("shutting down");
     notify("STOPPING=1");
     running.shutdown.cancel();

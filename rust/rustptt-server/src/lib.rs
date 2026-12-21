@@ -15,6 +15,7 @@ pub mod ota;
 pub mod proto;
 pub mod sdnotify;
 pub mod server;
+pub mod spot;
 pub mod state;
 pub mod tls;
 pub mod varint;

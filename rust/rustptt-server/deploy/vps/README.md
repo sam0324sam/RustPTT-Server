@@ -120,6 +120,13 @@ for is ignored. It also installs `jq` (if missing), puts `RUSTPTT_OTA_DIR=/var/l
 in the env file, and the server reads that directory (read-only). The firewall already
 allows ssh on port 22 (the ports `sshd` listens on).
 
+On Aliyun and Tencent, install.sh also finds the instance metadata service and sets
+`RUSTPTT_SPOT_NOTICE_URL` (every run; elsewhere the line is removed). The server reads the spot
+reclaim notice every 5 s, keeps serving through it, and about 15 s before the reclaim closes every
+connection and stops listening, so radios on a long 4G heartbeat start reconnecting at once instead
+of finding the rebuilt server at their next heartbeat. If the machine is still there 3 minutes past
+the reclaim time, the server exits and systemd starts it again.
+
 `rustptt-ota-receive` reads a tar archive from stdin (at most 128 MiB) holding exactly
 `latest.apk` and `latest.json` as plain files (`version_code`, `version_name`, `sha256`,
 `size`, `commit`). It checks them in a scratch directory (size and sha256 must match the APK),
