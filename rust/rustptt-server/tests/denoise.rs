@@ -103,6 +103,7 @@ async fn noise_is_suppressed_and_stream_framing_kept() {
 
     let sent = noise_frames(50); // 1 s
     let last = sent.len() - 1;
+    alice.take_floor().await;
     for (i, opus) in sent.iter().enumerate() {
         alice.tunnel(&voice::build_opus(0, 2 * i as u64, opus, i == last)).await;
     }
@@ -131,6 +132,7 @@ async fn duplicates_dropped_and_empty_final_packet_relayed() {
     alice.expect(MsgType::UserState).await;
 
     let frames = noise_frames(3);
+    alice.take_floor().await;
     alice.tunnel(&voice::build_opus(0, 10, &frames[0], false)).await;
     alice.tunnel(&voice::build_opus(0, 12, &frames[1], false)).await;
     alice.tunnel(&voice::build_opus(0, 10, &frames[0], false)).await; // duplicate
@@ -145,9 +147,14 @@ async fn duplicates_dropped_and_empty_final_packet_relayed() {
     bob.expect_none(MsgType::UdpTunnel, Duration::from_millis(300)).await;
 
     // The next utterance starts clean: its sequence numbers restart below the last one.
-    alice.tunnel(&voice::build_opus(0, 0, &frames[2], true)).await;
+    // (A terminator frees the floor only after voice of the same hold, so the spurt has one.)
+    alice.take_floor().await;
+    alice.tunnel(&voice::build_opus(0, 0, &frames[2], false)).await;
+    alice.tunnel(&voice::build_opus(0, 2, &[], true)).await;
     let (_, seq, opus, terminator) = parse_relayed(&bob.expect(MsgType::UdpTunnel).await);
-    assert_eq!((seq, opus.is_empty(), terminator), (0, false, true));
+    assert_eq!((seq, opus.is_empty(), terminator), (0, false, false));
+    let (_, seq, opus, terminator) = parse_relayed(&bob.expect(MsgType::UdpTunnel).await);
+    assert_eq!((seq, opus.is_empty(), terminator), (2, true, true));
     srv.shutdown.cancel();
 }
 
@@ -161,6 +168,7 @@ async fn status_line_counts_denoised_packets() {
 
     let sent = noise_frames(20);
     let last = sent.len() - 1;
+    alice.take_floor().await;
     for (i, opus) in sent.iter().enumerate() {
         alice.tunnel(&voice::build_opus(0, 2 * i as u64, opus, i == last)).await;
     }
