@@ -35,8 +35,8 @@ fn request(id: u32) -> mp::RustpttFloor {
     mp::RustpttFloor { kind: Some(Kind::Request as i32), request_id: Some(id), ..Default::default() }
 }
 
-fn release() -> mp::RustpttFloor {
-    mp::RustpttFloor { kind: Some(Kind::Release as i32), ..Default::default() }
+fn release(id: u32) -> mp::RustpttFloor {
+    mp::RustpttFloor { kind: Some(Kind::Release as i32), request_id: Some(id), ..Default::default() }
 }
 
 /// Alice and Bob in the root channel, both past their login snapshot (IDLE).
@@ -70,7 +70,8 @@ async fn simultaneous_requests_grant_exactly_one_then_release_goes_idle() {
     assert_eq!(l_reply.session, Some(winner.session));
     assert_eq!(l_reply.reason.as_deref(), Some("busy"));
 
-    winner.send(MsgType::RustpttFloor, &release()).await;
+    let id = w_reply.request_id.unwrap();
+    winner.send(MsgType::RustpttFloor, &release(id)).await;
     let idle = floor_until(loser, &[Kind::Idle]).await;
     assert_eq!(idle.session, Some(winner.session));
     let idle = floor_until(winner, &[Kind::Idle]).await;
@@ -206,10 +207,9 @@ async fn terminator_over_udp_is_sent_three_times() {
     for p in &got[1..] {
         assert_eq!(*p, (a.session, 101, vec![], true));
     }
-    // Exactly two extra copies, and none over the tunnel.
-    let mut buf = [0u8; 2048];
-    let extra = tokio::time::timeout(Duration::from_millis(200), b.udp_socket().await.recv(&mut buf)).await;
-    assert!(extra.is_err(), "a fourth terminator arrived");
+    // Exactly two extra copies, and none over the tunnel (the IDLE datagrams are skipped).
+    let extra = b.udp_recv_within(Duration::from_millis(200)).await;
+    assert!(extra.is_none(), "a fourth terminator arrived");
     b.expect_none(MsgType::UdpTunnel, Duration::from_millis(100)).await;
     srv.shutdown.cancel();
 }
@@ -232,5 +232,91 @@ async fn receiver_without_recent_udp_gets_the_tunnel() {
     a.take_floor().await;
     a.tunnel(&voice::build_opus(0, 3, &[2; 20], false)).await;
     assert_eq!(parse_relayed(&b.udp_recv().await.expect("UDP again")), (a.session, 3, vec![2; 20], false));
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn udp_request_is_answered_on_both_paths_and_a_repeat_gets_the_same_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let (mut a, mut b) = pair(srv.addr).await;
+    assert!(a.udp_ping(1).await);
+    assert!(b.udp_ping(2).await);
+
+    a.udp_send_floor(&request(5)).await;
+    let g_udp = a.udp_recv_floor().await.expect("GRANTED over UDP");
+    let g_tcp = floor_until(&mut a, &[Kind::Granted, Kind::Denied]).await;
+    assert_eq!(g_udp, g_tcp, "the UDP copy is the TCP message byte for byte");
+    assert_eq!((g_udp.kind(), g_udp.request_id, g_udp.session), (Kind::Granted, Some(5), Some(a.session)));
+    let seq = g_udp.seq.expect("seq set");
+    // Bob: TAKEN on TCP, and on UDP twice (the 20 ms resend), all with the grant's seq.
+    let t_tcp = floor_until(&mut b, &[Kind::Taken]).await;
+    assert_eq!((t_tcp.session, t_tcp.seq), (Some(a.session), Some(seq)));
+    for _ in 0..2 {
+        assert_eq!(b.udp_recv_floor().await.expect("TAKEN over UDP"), t_tcp);
+    }
+
+    // The TCP copy of the same REQUEST: GRANTED again on TCP only; nothing new for Bob.
+    a.send(MsgType::RustpttFloor, &request(5)).await;
+    assert_eq!(floor_until(&mut a, &[Kind::Granted, Kind::Denied]).await, g_tcp);
+    assert!(a.udp_recv_floor_within(Duration::from_millis(200)).await.is_none());
+    // A UDP repeat: GRANTED again on UDP only.
+    a.udp_send_floor(&request(5)).await;
+    assert_eq!(a.udp_recv_floor().await.expect("repeat over UDP"), g_udp);
+    a.expect_none(MsgType::RustpttFloor, Duration::from_millis(200)).await;
+    b.expect_none(MsgType::RustpttFloor, Duration::from_millis(100)).await;
+    assert!(b.udp_recv_floor_within(Duration::from_millis(100)).await.is_none());
+
+    // Bob asks over UDP while Alice holds it: DENIED on both paths; a repeat is DENIED again.
+    b.udp_send_floor(&request(7)).await;
+    let d = b.udp_recv_floor().await.expect("DENIED over UDP");
+    assert_eq!((d.kind(), d.request_id, d.session, d.seq), (Kind::Denied, Some(7), Some(a.session), Some(seq)));
+    assert_eq!(floor_until(&mut b, &[Kind::Denied]).await, d);
+    b.udp_send_floor(&request(7)).await;
+    assert_eq!(b.udp_recv_floor().await.expect("DENIED again"), d);
+
+    // RELEASE over UDP: IDLE with the next seq, on TCP and UDP to both.
+    a.udp_send_floor(&release(5)).await;
+    let idle = floor_until(&mut b, &[Kind::Idle]).await;
+    assert_eq!((idle.session, idle.seq), (Some(a.session), Some(seq + 1)));
+    assert_eq!(b.udp_recv_floor().await.expect("IDLE over UDP"), idle);
+    assert_eq!(floor_until(&mut a, &[Kind::Idle]).await, idle);
+    // Its repeat changes nothing.
+    a.udp_send_floor(&release(5)).await;
+    b.expect_none(MsgType::RustpttFloor, Duration::from_millis(200)).await;
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn stale_release_does_not_free_a_newer_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let (mut a, mut b) = pair(srv.addr).await;
+    a.send(MsgType::RustpttFloor, &request(1)).await;
+    floor_until(&mut a, &[Kind::Granted]).await;
+    // Press 2 (RELEASE 1 lost), then RELEASE 1 arrives late.
+    a.send(MsgType::RustpttFloor, &request(2)).await;
+    assert_eq!(floor_until(&mut a, &[Kind::Granted]).await.request_id, Some(2));
+    a.send(MsgType::RustpttFloor, &release(1)).await;
+    b.send(MsgType::RustpttFloor, &request(9)).await;
+    let d = floor_until(&mut b, &[Kind::Granted, Kind::Denied]).await;
+    assert_eq!((d.kind(), d.session), (Kind::Denied, Some(a.session)), "the floor is still Alice's");
+    a.send(MsgType::RustpttFloor, &release(2)).await;
+    assert_eq!(floor_until(&mut b, &[Kind::Idle]).await.session, Some(a.session));
+    srv.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn floor_datagram_that_fails_crypto_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start(test_config(dir.path())).await;
+    let (mut a, _b) = pair(srv.addr).await;
+    assert!(a.udp_ping(1).await);
+    // A REQUEST in plaintext (no crypto) from Alice's own address.
+    let mut p = vec![voice::TYPE_FLOOR << 5];
+    prost::Message::encode(&request(3), &mut p).unwrap();
+    a.udp_socket().await.send(&p).await.unwrap();
+    a.expect_none(MsgType::RustpttFloor, Duration::from_millis(300)).await;
+    assert!(a.udp_recv_floor_within(Duration::from_millis(100)).await.is_none());
     srv.shutdown.cancel();
 }

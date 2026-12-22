@@ -273,11 +273,51 @@ impl TestClient {
         self.udp_socket().await.send(&enc).await.unwrap();
     }
 
-    /// Receives and decrypts one UDP packet.
-    pub async fn udp_recv(&mut self) -> Option<Vec<u8>> {
+    /// Receives and decrypts one UDP packet within `wait`, of any type.
+    pub async fn udp_recv_any(&mut self, wait: Duration) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; 2048];
-        let n = tokio::time::timeout(WAIT, self.udp.as_ref()?.recv(&mut buf)).await.ok()?.ok()?;
+        let n = tokio::time::timeout(wait, self.udp.as_ref()?.recv(&mut buf)).await.ok()?.ok()?;
         self.crypt.as_mut().unwrap().decrypt(&buf[..n]).ok()
+    }
+
+    /// Receives and decrypts one UDP packet that is not a floor message (those are skipped).
+    pub async fn udp_recv(&mut self) -> Option<Vec<u8>> {
+        self.udp_recv_within(WAIT).await
+    }
+
+    /// [`Self::udp_recv`] with its own time limit.
+    pub async fn udp_recv_within(&mut self, wait: Duration) -> Option<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let p = self.udp_recv_any(left).await?;
+            if p.first().map(|b| b >> 5) != Some(voice::TYPE_FLOOR) {
+                return Some(p);
+            }
+        }
+    }
+
+    /// The next floor message over UDP (other datagrams are skipped).
+    pub async fn udp_recv_floor(&mut self) -> Option<mp::RustpttFloor> {
+        self.udp_recv_floor_within(WAIT).await
+    }
+
+    pub async fn udp_recv_floor_within(&mut self, wait: Duration) -> Option<mp::RustpttFloor> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let p = self.udp_recv_any(left).await?;
+            if p.first() == Some(&(voice::TYPE_FLOOR << 5)) {
+                return Some(mp::RustpttFloor::decode(&p[1..]).expect("a floor datagram decodes"));
+            }
+        }
+    }
+
+    /// Sends a floor message over UDP only (header `TYPE_FLOOR << 5`, then the protobuf).
+    pub async fn udp_send_floor(&mut self, m: &mp::RustpttFloor) {
+        let mut p = vec![voice::TYPE_FLOOR << 5];
+        m.encode(&mut p).unwrap();
+        self.udp_send_plain(&p).await;
     }
 
     /// Sends an encrypted UDP ping and waits for its echo (switches this client to UDP).
@@ -296,7 +336,10 @@ impl TestClient {
     /// target-0 voice is relayed).
     pub async fn take_floor(&mut self) {
         use mp::rustptt_floor::Kind;
-        let req = mp::RustpttFloor { kind: Some(Kind::Request as i32), request_id: Some(1), ..Default::default() };
+        // A new request_id per press: the server answers a repeated one without arbitrating.
+        static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let id = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let req = mp::RustpttFloor { kind: Some(Kind::Request as i32), request_id: Some(id), ..Default::default() };
         self.send(MsgType::RustpttFloor, &req).await;
         loop {
             let m: mp::RustpttFloor = self.expect_msg(MsgType::RustpttFloor).await;

@@ -199,6 +199,7 @@ mod tests {
             session: Some(42),
             channel_id: Some(3),
             reason: Some("busy".into()),
+            seq: Some(0xFFFF_FFFF),
         };
         let f = frame(MsgType::RustpttFloor, &m);
         assert_eq!(u16::from_be_bytes([f[0], f[1]]), 103);
