@@ -5,7 +5,7 @@ use crate::guard::{ip_key, LogGate, PreAuthGuard};
 use crate::loc_io::{self, LocDir};
 use crate::proto::MAX_FRAME_LEN;
 use crate::server::{
-    Flow, Out, OutQueue, Server, LOG_GATE_EVERY, OUT_QUEUE, STATE_FLUSH_WAIT, STATUS_INTERVAL, VOICE_MAX_AGE,
+    Flow, Out, OutQueue, Server, FLOOR_TICK, LOG_GATE_EVERY, OUT_QUEUE, STATE_FLUSH_WAIT, STATUS_INTERVAL, VOICE_MAX_AGE,
 };
 use crate::state::Store;
 use crate::tls;
@@ -72,8 +72,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningServer> {
     if server.cfg.denoise {
         #[cfg(feature = "denoise")]
         {
-            let (dcfg, workers, udp) = (rustptt_denoise::DenoiseConfig::from_env(), server.cfg.denoise_workers, udp.clone());
-            match tokio::task::spawn_blocking(move || crate::denoise::DenoisePool::start(dcfg, workers, udp)).await? {
+            let (dcfg, workers, out) =
+                (rustptt_denoise::DenoiseConfig::from_env(), server.cfg.denoise_workers, server.voice_out.clone());
+            match tokio::task::spawn_blocking(move || crate::denoise::DenoisePool::start(dcfg, workers, out)).await? {
                 Ok(pool) => server.denoise = Some(pool),
                 Err(e) => warn!("denoise disabled, relaying voice unprocessed: {e}"),
             }
@@ -174,10 +175,13 @@ async fn sweep_loop(server: Arc<Server>, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // First tick fires at once: prune at startup, then hourly.
     let mut prune = tokio::time::interval(Duration::from_secs(3600));
+    let mut floor_tick = tokio::time::interval(FLOOR_TICK);
+    floor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0u64;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
+            _ = floor_tick.tick() => server.floor_tick(),
             _ = tick.tick() => {
                 server.sweep_timeouts();
                 server.location_tick(loc_io::now_ms());
