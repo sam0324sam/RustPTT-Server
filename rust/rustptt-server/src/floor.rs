@@ -8,10 +8,12 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// The holder sent no voice this long after GRANTED: REVOKED "silence".
-pub const GRANT_SILENCE: Duration = Duration::from_millis(3000);
+/// The holder sent no voice this long after GRANTED: REVOKED "silence". Clients send an
+/// explicit RELEASE, so the silence timers are only a dead-man for a holder that crashed or
+/// lost its link (a talking client sends ~50 packets/s, no DTX).
+pub const GRANT_SILENCE: Duration = Duration::from_millis(5000);
 /// The holder sent no voice this long after its last voice packet: REVOKED "silence".
-pub const VOICE_SILENCE: Duration = Duration::from_millis(1500);
+pub const VOICE_SILENCE: Duration = Duration::from_millis(3000);
 /// Hard limit on one hold: REVOKED "tot" (the client's own TOT is 60 s).
 pub const MAX_HOLD: Duration = Duration::from_secs(65);
 /// A non-holder's packets closer together than this are one spurt (one DENIED per spurt).
@@ -240,10 +242,10 @@ mod tests {
     fn holder_re_request_is_granted_again() {
         let (mut f, t) = (Floors::default(), t0());
         f.request(CH, 1, Some(1), t);
-        let again = f.request(CH, 1, Some(2), ms(t, 2900));
+        let again = f.request(CH, 1, Some(2), ms(t, 4900));
         assert!(matches!(again[0], Action::Granted { to: 1, request_id: Some(2), .. }));
-        // The new grant restarts the 3 s silence timer.
-        assert!(f.tick(ms(t, 3500)).is_empty());
+        // The new grant restarts the 5 s silence timer.
+        assert!(f.tick(ms(t, 5500)).is_empty());
     }
 
     #[test]
@@ -325,34 +327,34 @@ mod tests {
     }
 
     #[test]
-    fn no_voice_within_3s_of_granted_is_revoked() {
+    fn no_voice_within_5s_of_granted_is_revoked() {
         let (mut f, t) = (Floors::default(), t0());
         f.request(CH, 1, None, t);
-        assert!(f.tick(ms(t, 2999)).is_empty());
-        assert_eq!(f.tick(ms(t, 3000)), vec![
+        assert!(f.tick(ms(t, 4999)).is_empty());
+        assert_eq!(f.tick(ms(t, 5000)), vec![
             Action::Revoked { to: 1, channel: CH, reason: REASON_SILENCE },
             Action::Idle { channel: CH, holder: 1 }
         ]);
         assert_eq!(f.holder(CH), None);
-        assert!(f.tick(ms(t, 4000)).is_empty());
+        assert!(f.tick(ms(t, 6000)).is_empty());
     }
 
     #[test]
-    fn silence_of_1_5s_after_last_voice_is_revoked() {
+    fn silence_of_3s_after_last_voice_is_revoked() {
         let (mut f, t) = (Floors::default(), t0());
         f.request(CH, 1, None, t);
         f.voice(CH, 1, false, ms(t, 100));
-        f.voice(CH, 1, false, ms(t, 2000));
-        assert!(f.tick(ms(t, 3400)).is_empty());
-        assert_eq!(f.tick(ms(t, 3500))[0], Action::Revoked { to: 1, channel: CH, reason: REASON_SILENCE });
+        f.voice(CH, 1, false, ms(t, 4000));
+        assert!(f.tick(ms(t, 6999)).is_empty());
+        assert_eq!(f.tick(ms(t, 7000))[0], Action::Revoked { to: 1, channel: CH, reason: REASON_SILENCE });
     }
 
     #[test]
-    fn implicit_grant_without_more_voice_is_revoked_after_1_5s() {
+    fn implicit_grant_without_more_voice_is_revoked_after_3s() {
         let (mut f, t) = (Floors::default(), t0());
         f.voice(CH, 1, false, t);
-        assert!(f.tick(ms(t, 1499)).is_empty());
-        assert_eq!(f.tick(ms(t, 1500))[0], Action::Revoked { to: 1, channel: CH, reason: REASON_SILENCE });
+        assert!(f.tick(ms(t, 2999)).is_empty());
+        assert_eq!(f.tick(ms(t, 3000))[0], Action::Revoked { to: 1, channel: CH, reason: REASON_SILENCE });
     }
 
     #[test]

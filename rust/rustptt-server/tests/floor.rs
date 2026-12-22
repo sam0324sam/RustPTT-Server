@@ -120,7 +120,8 @@ async fn old_client_voice_takes_the_floor_and_silence_revokes_it() {
     let d = floor_until(&mut b, &[Kind::Denied, Kind::Granted]).await;
     assert_eq!((d.kind(), d.request_id, d.session), (Kind::Denied, Some(5), Some(a.session)));
 
-    // 1.5 s without voice from the holder: REVOKED "silence", then IDLE.
+    // 3 s without voice from the holder: REVOKED "silence", then IDLE.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let r = floor_until(&mut a, &[Kind::Revoked]).await;
     assert_eq!(r.reason.as_deref(), Some("silence"));
     assert_eq!(floor_until(&mut b, &[Kind::Idle]).await.session, Some(a.session));
