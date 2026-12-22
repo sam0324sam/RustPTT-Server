@@ -773,3 +773,23 @@ message RustpttLog {
 	// Carried by REQUEST, echoed by UPLOAD.
 	optional string request_id = 5;
 }
+
+// RustPTT extension: floor control (TCP type 103). The server is the single judge of who may
+// talk in a channel.
+message RustpttFloor {
+	enum Kind {
+		KIND_UNSPECIFIED = 0;
+		REQUEST = 1;   // client -> server: PTT pressed, I want the floor
+		GRANTED = 2;   // server -> requester: you hold the floor
+		DENIED = 3;    // server -> requester: someone else holds it (session = holder)
+		RELEASE = 4;   // client -> server: PTT released (sent after the voice terminator)
+		TAKEN = 5;     // server -> the other members of the channel: session now holds the floor
+		IDLE = 6;      // server -> channel members (incl. the old holder): the floor is free; session = the holder that just released
+		REVOKED = 7;   // server -> holder: the floor was taken away (reason: "tot", "silence", "moved")
+	}
+	optional Kind kind = 1;
+	optional uint32 request_id = 2;  // chosen by the client in REQUEST, echoed in GRANTED / DENIED
+	optional uint32 session = 3;     // holder session (see Kind comments)
+	optional uint32 channel_id = 4;
+	optional string reason = 5;      // DENIED / REVOKED
+}

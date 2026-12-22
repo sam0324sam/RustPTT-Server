@@ -48,6 +48,8 @@ pub enum MsgType {
     RustpttOta = 101,
     /// RustPTT extension: log upload.
     RustpttLog = 102,
+    /// RustPTT extension: floor control (who may talk in a channel).
+    RustpttFloor = 103,
 }
 
 impl MsgType {
@@ -84,6 +86,7 @@ impl MsgType {
             100 => RustpttLocation,
             101 => RustpttOta,
             102 => RustpttLog,
+            103 => RustpttFloor,
             _ => return None,
         })
     }
@@ -153,7 +156,8 @@ mod tests {
     fn rustptt_ota_and_log_type_ids() {
         assert_eq!(MsgType::from_u16(101), Some(MsgType::RustpttOta));
         assert_eq!(MsgType::from_u16(102), Some(MsgType::RustpttLog));
-        assert_eq!(MsgType::from_u16(103), None);
+        assert_eq!(MsgType::from_u16(103), Some(MsgType::RustpttFloor));
+        assert_eq!(MsgType::from_u16(104), None);
         let f = frame(MsgType::RustpttOta, &mp::RustpttOta::default());
         assert_eq!(u16::from_be_bytes([f[0], f[1]]), 101);
         let f = frame(MsgType::RustpttLog, &mp::RustpttLog::default());
@@ -183,5 +187,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(mp::RustpttLog::decode(l.encode_to_vec().as_slice()).unwrap(), l);
+    }
+
+    #[test]
+    fn rustptt_floor_type_id_and_round_trip() {
+        use mp::rustptt_floor::Kind;
+        assert_eq!(MsgType::from_u16(103), Some(MsgType::RustpttFloor));
+        let m = mp::RustpttFloor {
+            kind: Some(Kind::Denied as i32),
+            request_id: Some(0xFFFF_FFFF),
+            session: Some(42),
+            channel_id: Some(3),
+            reason: Some("busy".into()),
+        };
+        let f = frame(MsgType::RustpttFloor, &m);
+        assert_eq!(u16::from_be_bytes([f[0], f[1]]), 103);
+        assert_eq!(u32::from_be_bytes([f[2], f[3], f[4], f[5]]) as usize, f.len() - 6);
+        assert_eq!(mp::RustpttFloor::decode(&f[6..]).unwrap(), m);
+        let kinds = [Kind::Unspecified, Kind::Request, Kind::Granted, Kind::Denied, Kind::Release, Kind::Taken, Kind::Idle, Kind::Revoked];
+        for (i, k) in kinds.into_iter().enumerate() {
+            assert_eq!(k as i32, i as i32);
+        }
+        // An empty message decodes to all-unset fields (kind unspecified).
+        assert_eq!(mp::RustpttFloor::decode(&[][..]).unwrap().kind(), Kind::Unspecified);
     }
 }
