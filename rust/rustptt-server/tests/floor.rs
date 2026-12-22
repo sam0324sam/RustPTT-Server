@@ -106,21 +106,23 @@ async fn non_holder_voice_is_dropped_and_denied_and_terminator_goes_idle() {
 }
 
 #[tokio::test]
-async fn old_client_voice_takes_the_floor_and_silence_revokes_it() {
+async fn voice_without_request_is_dropped_and_silence_revokes_the_holder() {
     let dir = tempfile::tempdir().unwrap();
     let srv = start(test_config(dir.path())).await;
     let (mut a, mut b) = pair(srv.addr).await;
 
-    // No REQUEST (old client): voice on a free floor is an implicit grant.
+    // Only an explicit REQUEST gets the floor: voice on a free floor is dropped, DENIED "no_floor".
     a.tunnel(&voice::build_opus(0, 1, &[5; 30], false)).await;
-    assert_eq!(floor_until(&mut b, &[Kind::Taken]).await.session, Some(a.session));
-    b.expect(MsgType::UdpTunnel).await;
-    // A REQUEST from Bob now is denied.
-    b.send(MsgType::RustpttFloor, &request(5)).await;
-    let d = floor_until(&mut b, &[Kind::Denied, Kind::Granted]).await;
-    assert_eq!((d.kind(), d.request_id, d.session), (Kind::Denied, Some(5), Some(a.session)));
+    a.tunnel(&voice::build_opus(0, 2, &[5; 30], false)).await;
+    let d = floor_until(&mut a, &[Kind::Denied]).await;
+    assert_eq!((d.reason.as_deref(), d.session), (Some("no_floor"), None));
+    b.expect_none(MsgType::UdpTunnel, Duration::from_millis(200)).await;
+    a.expect_none(MsgType::RustpttFloor, Duration::from_millis(100)).await;
 
-    // 3 s without voice from the holder: REVOKED "silence", then IDLE.
+    // A holder that goes quiet for 3 s: REVOKED "silence", then IDLE.
+    a.take_floor().await;
+    a.tunnel(&voice::build_opus(0, 3, &[5; 30], false)).await;
+    b.expect(MsgType::UdpTunnel).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let r = floor_until(&mut a, &[Kind::Revoked]).await;
     assert_eq!(r.reason.as_deref(), Some("silence"));
@@ -192,6 +194,7 @@ async fn terminator_over_udp_is_sent_three_times() {
     let (mut a, mut b) = pair(srv.addr).await;
     assert!(a.udp_ping(1).await);
     assert!(b.udp_ping(2).await);
+    a.take_floor().await;
 
     a.udp_send_plain(&voice::build_opus(0, 100, &[3; 60], false)).await;
     a.udp_send_plain(&voice::build_opus(0, 101, &[], true)).await;
@@ -218,6 +221,7 @@ async fn receiver_without_recent_udp_gets_the_tunnel() {
     let (mut a, mut b) = pair(srv.addr).await;
     assert!(b.udp_ping(2).await);
     // Bob's UDP then goes silent (blocked) for longer than the proof window.
+    a.take_floor().await;
     tokio::time::sleep(UDP_PROOF + Duration::from_millis(300)).await;
     a.tunnel(&voice::build_opus(0, 1, &[1; 20], false)).await;
     a.tunnel(&voice::build_opus(0, 2, &[], true)).await;
@@ -225,6 +229,7 @@ async fn receiver_without_recent_udp_gets_the_tunnel() {
     assert_eq!(parse_relayed(&b.expect(MsgType::UdpTunnel).await), (a.session, 2, vec![], true));
     // A fresh UDP packet from Bob proves UDP again.
     assert!(b.udp_ping(3).await);
+    a.take_floor().await;
     a.tunnel(&voice::build_opus(0, 3, &[2; 20], false)).await;
     assert_eq!(parse_relayed(&b.udp_recv().await.expect("UDP again")), (a.session, 3, vec![2; 20], false));
     srv.shutdown.cancel();

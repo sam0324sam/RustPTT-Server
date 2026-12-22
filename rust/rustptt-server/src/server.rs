@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
-use crate::floor::{self, Action, Floors};
+use crate::floor::{Action, Floors};
 use crate::guard::{ip_key, AuthThrottle, LogGate, PreAuthGuard, PreAuthLimiter, AUTH_THROTTLE_MAX_IPS};
 use crate::loc_io::{LocDir, LocWriter};
 use crate::location::LocationStore;
@@ -511,10 +511,10 @@ impl World {
                         c.send(floor_frame(Kind::Granted, channel, Some(to), request_id, None));
                     }
                 }
-                Action::Denied { to, channel, request_id, holder } => {
-                    debug!(session = to, channel, holder, "floor denied");
+                Action::Denied { to, channel, request_id, holder, reason } => {
+                    debug!(session = to, channel, holder, reason, "floor denied");
                     if let Some(c) = self.authed_client(to) {
-                        c.send(floor_frame(Kind::Denied, channel, Some(holder), request_id, Some(floor::REASON_BUSY)));
+                        c.send(floor_frame(Kind::Denied, channel, holder, request_id, Some(reason)));
                     }
                 }
                 Action::Taken { channel, holder } => {
@@ -1693,16 +1693,12 @@ impl Server {
                         w.emit_floor(actions);
                         return;
                     }
-                    // TAKEN goes out before the voice it announces; IDLE after the terminator.
-                    let (after, before): (Vec<Action>, Vec<Action>) =
-                        actions.into_iter().partition(|a| matches!(a, Action::Idle { .. }));
-                    w.emit_floor(before);
                     let receivers: Vec<Arc<Client>> = w
                         .authed()
                         .filter(|(c, ru)| c.session != sender.session && ru.channel == channel && !ru.self_deaf)
                         .map(|(c, _)| c.clone())
                         .collect();
-                    (receivers, after)
+                    (receivers, actions)
                 }
                 voice::TARGET_LOOPBACK => (vec![sender.clone()], vec![]),
                 _ => return, // whisper/shout targets are not supported

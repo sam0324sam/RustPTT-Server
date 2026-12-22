@@ -66,6 +66,7 @@ async fn voice_over_tcp_tunnel_reaches_channel_members_only() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    a.take_floor().await;
     a.tunnel(&voice::build_opus(0, 10, &[7; 40], false)).await;
     a.tunnel(&voice::build_opus(0, 12, &[], true)).await; // empty terminator must be forwarded
 
@@ -89,6 +90,7 @@ async fn udp_voice_and_switching_back_to_tcp() {
     // Encrypted UDP pings are echoed and switch both to UDP delivery.
     assert!(a.udp_ping(1).await);
     assert!(b.udp_ping(2).await);
+    a.take_floor().await;
 
     let mut pkt = voice::build_opus(0, 100, &[3; 60], false);
     a.udp_send_plain(&pkt).await;
@@ -122,6 +124,7 @@ async fn muted_sender_and_deafened_receiver_get_no_voice() {
     b.send(MsgType::UserState, &mp::UserState { self_deaf: Some(true), ..Default::default() }).await;
     let st: mp::UserState = a.expect_msg(MsgType::UserState).await;
     assert_eq!((st.session, st.self_deaf, st.self_mute), (Some(b.session), Some(true), Some(true)));
+    a.take_floor().await;
     a.tunnel(&voice::build_opus(0, 1, &[1; 10], false)).await;
     b.expect_none(MsgType::UdpTunnel, Duration::from_millis(300)).await;
 
@@ -542,6 +545,7 @@ async fn status_lines_report_users_paths_and_drops() {
     let mut b = logged_in(srv.addr, "Bob").await;
     a.expect(MsgType::UserState).await; // Bob joined
 
+    a.take_floor().await;
     a.tunnel(&voice::build_opus(0, 1, &[7; 40], false)).await;
     b.expect(MsgType::UdpTunnel).await;
     let lines = srv.server.status_lines();

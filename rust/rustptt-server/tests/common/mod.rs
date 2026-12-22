@@ -292,6 +292,22 @@ impl TestClient {
         self.send_raw(MsgType::UdpTunnel, packet).await;
     }
 
+    /// REQUEST the floor of the current channel and wait for GRANTED (only the floor holder's
+    /// target-0 voice is relayed).
+    pub async fn take_floor(&mut self) {
+        use mp::rustptt_floor::Kind;
+        let req = mp::RustpttFloor { kind: Some(Kind::Request as i32), request_id: Some(1), ..Default::default() };
+        self.send(MsgType::RustpttFloor, &req).await;
+        loop {
+            let m: mp::RustpttFloor = self.expect_msg(MsgType::RustpttFloor).await;
+            match m.kind() {
+                Kind::Granted => return,
+                Kind::Denied => panic!("floor denied: {m:?}"),
+                _ => {}
+            }
+        }
+    }
+
     pub async fn join(&mut self, channel: u32) {
         self.send(MsgType::UserState, &mp::UserState { channel_id: Some(channel), ..Default::default() }).await;
     }
