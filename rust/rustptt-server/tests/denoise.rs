@@ -147,10 +147,14 @@ async fn duplicates_dropped_and_empty_final_packet_relayed() {
     bob.expect_none(MsgType::UdpTunnel, Duration::from_millis(300)).await;
 
     // The next utterance starts clean: its sequence numbers restart below the last one.
+    // (A terminator frees the floor only after voice of the same hold, so the spurt has one.)
     alice.take_floor().await;
-    alice.tunnel(&voice::build_opus(0, 0, &frames[2], true)).await;
+    alice.tunnel(&voice::build_opus(0, 0, &frames[2], false)).await;
+    alice.tunnel(&voice::build_opus(0, 2, &[], true)).await;
     let (_, seq, opus, terminator) = parse_relayed(&bob.expect(MsgType::UdpTunnel).await);
-    assert_eq!((seq, opus.is_empty(), terminator), (0, false, true));
+    assert_eq!((seq, opus.is_empty(), terminator), (0, false, false));
+    let (_, seq, opus, terminator) = parse_relayed(&bob.expect(MsgType::UdpTunnel).await);
+    assert_eq!((seq, opus.is_empty(), terminator), (2, true, true));
     srv.shutdown.cancel();
 }
 

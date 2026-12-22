@@ -52,6 +52,7 @@ pub enum Action {
 struct Hold {
     session: u32,
     granted_at: Instant,
+    /// Last non-terminator voice packet since GRANTED (`None`: the holder has not spoken yet).
     last_voice_at: Option<Instant>,
 }
 
@@ -114,12 +115,16 @@ impl Floors {
     pub fn voice(&mut self, channel: u32, session: u32, terminator: bool, now: Instant) -> (bool, Vec<Action>) {
         match self.holds.get_mut(&channel) {
             Some(h) if h.session == session => {
-                h.last_voice_at = Some(now);
-                if terminator {
+                if !terminator {
+                    h.last_voice_at = Some(now);
+                    (true, vec![])
+                } else if h.last_voice_at.is_some() {
                     // Relayed first by the caller; then the floor is free.
                     (true, vec![self.release(channel, session, now)])
                 } else {
-                    (true, vec![])
+                    // A terminator before any voice of this hold is the previous spurt's, late
+                    // in the client's send queue: it must not free the new floor.
+                    (false, vec![])
                 }
             }
             Some(h) => {
@@ -319,6 +324,22 @@ mod tests {
         f.request(CH, 2, None, ms(t, 30));
         assert_eq!(f.release_request(CH, 1, ms(t, 40)), vec![]);
         assert_eq!(f.holder(CH), Some(2));
+    }
+
+    #[test]
+    fn late_terminator_before_any_voice_does_not_release_a_new_grant() {
+        let (mut f, t) = (Floors::default(), t0());
+        f.request(CH, 1, None, t);
+        // The previous spurt's terminator arrives after the new GRANTED: dropped, floor kept.
+        assert_eq!(f.voice(CH, 1, true, ms(t, 10)), (false, vec![]));
+        assert_eq!(f.holder(CH), Some(1));
+        // It does not count as voice for the dead-man timer either.
+        assert!(matches!(f.tick(ms(t, 5000))[..], [Action::Revoked { to: 1, reason: REASON_SILENCE, .. }, _]));
+        // Once the holder has spoken, its terminator releases as before.
+        f.request(CH, 1, None, ms(t, 6000));
+        f.voice(CH, 1, false, ms(t, 6020));
+        assert_eq!(f.voice(CH, 1, true, ms(t, 6040)), (true, vec![Action::Idle { channel: CH, holder: 1 }]));
+        assert_eq!(f.holder(CH), None);
     }
 
     #[test]
