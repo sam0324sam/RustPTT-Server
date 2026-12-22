@@ -143,8 +143,13 @@ impl TestClient {
     }
 
     pub async fn send_raw(&mut self, ty: MsgType, body: &[u8]) {
+        self.send_type(ty as u16, body).await;
+    }
+
+    /// A frame with any type id, also one the protocol does not have.
+    pub async fn send_type(&mut self, ty: u16, body: &[u8]) {
         let mut buf = Vec::with_capacity(6 + body.len());
-        buf.extend_from_slice(&(ty as u16).to_be_bytes());
+        buf.extend_from_slice(&ty.to_be_bytes());
         buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
         buf.extend_from_slice(body);
         self.wr.write_all(&buf).await.unwrap();

@@ -2,14 +2,16 @@
 
 use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
+use crate::floor::{self, Action, Floors};
 use crate::guard::{ip_key, AuthThrottle, LogGate, PreAuthGuard, PreAuthLimiter, AUTH_THROTTLE_MAX_IPS};
 use crate::loc_io::{LocDir, LocWriter};
 use crate::location::LocationStore;
 use crate::logs::{self, RateLimiter};
 use crate::ota::{self, OtaStore};
-use crate::proto::{frame, mp, perm, tunnel_frame, MsgType};
+use crate::proto::{frame, mp, perm, MsgType};
 use crate::state::{constant_time_eq, ChannelRecord, PasswordHash, State, Store};
 use crate::voice;
+use crate::voice_out::VoiceOut;
 use bytes::Bytes;
 use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,6 +29,11 @@ pub const SUPERUSER_ID: u32 = 0;
 pub const SUPERUSER_NAME: &str = "SuperUser";
 const MAX_TEXT_LEN: usize = 5000;
 const MAX_NAME_LEN: usize = 100;
+/// Voice goes to a receiver over UDP only if a valid UDP datagram from that receiver arrived
+/// this recently; otherwise over the TCP tunnel, which cannot silently lose a whole spurt.
+pub const UDP_PROOF: Duration = Duration::from_secs(5);
+/// How often the floor timeouts are checked.
+pub const FLOOR_TICK: Duration = Duration::from_millis(100);
 /// Sent to a session replaced by a newer login with the same name (shown on the kicked device).
 const REPLACED_REASON: &str = "此名稱已在其他裝置登入";
 /// Reject text (sent as `RejectType::None`) for logins from an address banned for failed
@@ -188,9 +195,11 @@ pub struct Client {
     ota_task: Mutex<Option<tokio::task::AbortHandle>>,
     pub crypt: Mutex<CryptState>,
     pub udp_addr: Mutex<Option<SocketAddr>>,
-    /// Deliver voice over UDP (true) or the TCP tunnel (false).
+    /// The client uses UDP (true) or tunnels its voice over TCP (false).
     pub udp_active: AtomicBool,
     pub connected_at: Instant,
+    /// Last valid UDP datagram from this client, in ms since `connected_at` (`u64::MAX`: never).
+    last_udp_rx_ms: AtomicU64,
     last_activity_ms: AtomicU64,
     /// This connection's per-IP pre-auth slot, held until it authenticates or becomes a probe.
     preauth: Mutex<Option<PreAuthGuard>>,
@@ -220,6 +229,7 @@ impl Client {
             udp_addr: Mutex::new(None),
             udp_active: AtomicBool::new(false),
             connected_at: now,
+            last_udp_rx_ms: AtomicU64::new(u64::MAX),
             last_activity_ms: AtomicU64::new(now.duration_since(epoch).as_millis() as u64),
             preauth: Mutex::new(None),
             queue: Arc::new(OutQueue::default()),
@@ -245,6 +255,27 @@ impl Client {
             info!(session = self.session, peer = %self.peer, path, suppressed, "voice path switched");
         }
         true
+    }
+
+    /// A valid UDP datagram from this client just arrived: proof that its UDP works.
+    pub fn note_udp_rx(&self) {
+        self.last_udp_rx_ms.store(self.connected_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// True if a valid UDP datagram from this client arrived within [`UDP_PROOF`].
+    pub fn udp_proven(&self) -> bool {
+        let last = self.last_udp_rx_ms.load(Ordering::Relaxed);
+        last != u64::MAX
+            && (self.connected_at.elapsed().as_millis() as u64).saturating_sub(last) <= UDP_PROOF.as_millis() as u64
+    }
+
+    /// Where to send this client's voice over UDP: its UDP address, if it uses UDP and its UDP
+    /// is proven; `None` means the TCP tunnel.
+    pub fn udp_target(&self) -> Option<SocketAddr> {
+        if !self.udp_active.load(Ordering::Relaxed) || !self.udp_proven() {
+            return None;
+        }
+        *self.udp_addr.lock().unwrap()
     }
 
     /// Counts a crypt resync (`by_server`: the server asked the client to resync).
@@ -428,6 +459,8 @@ pub struct World {
     pub conns: HashMap<u32, Conn>,
     next_session: u32,
     state: State,
+    /// Who holds the floor of each channel.
+    pub floor: Floors,
 }
 
 impl World {
@@ -456,6 +489,75 @@ impl World {
         for (c, _) in self.authed() {
             c.send(frame.clone());
         }
+    }
+
+    fn authed_client(&self, session: u32) -> Option<&Arc<Client>> {
+        let conn = self.conns.get(&session)?;
+        matches!(conn.phase, Phase::Authed(_)).then_some(&conn.client)
+    }
+
+    fn members(&self, channel: u32) -> impl Iterator<Item = &Arc<Client>> {
+        self.authed().filter(move |(_, u)| u.channel == channel).map(|(c, _)| c)
+    }
+
+    /// Sends what the floor arbiter decided.
+    fn emit_floor(&self, actions: Vec<Action>) {
+        use mp::rustptt_floor::Kind;
+        for a in actions {
+            match a {
+                Action::Granted { to, channel, request_id } => {
+                    debug!(session = to, channel, "floor granted");
+                    if let Some(c) = self.authed_client(to) {
+                        c.send(floor_frame(Kind::Granted, channel, Some(to), request_id, None));
+                    }
+                }
+                Action::Denied { to, channel, request_id, holder } => {
+                    debug!(session = to, channel, holder, "floor denied");
+                    if let Some(c) = self.authed_client(to) {
+                        c.send(floor_frame(Kind::Denied, channel, Some(holder), request_id, Some(floor::REASON_BUSY)));
+                    }
+                }
+                Action::Taken { channel, holder } => {
+                    let f = floor_frame(Kind::Taken, channel, Some(holder), None, None);
+                    for c in self.members(channel).filter(|c| c.session != holder) {
+                        c.send(f.clone());
+                    }
+                }
+                Action::Idle { channel, holder } => {
+                    let f = floor_frame(Kind::Idle, channel, Some(holder), None, None);
+                    for c in self.members(channel) {
+                        c.send(f.clone());
+                    }
+                }
+                Action::Revoked { to, channel, reason } => {
+                    info!(session = to, channel, reason, "floor revoked");
+                    if let Some(c) = self.authed_client(to) {
+                        c.send(floor_frame(Kind::Revoked, channel, Some(to), None, Some(reason)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `session` (still connected) moved out of channel `old`: release the floor it held there,
+    /// then tell it the floor state of its new channel.
+    fn floor_moved(&mut self, old: u32, session: u32) {
+        let actions = self.floor.leave(old, session, true, Instant::now());
+        self.emit_floor(actions);
+        if let Some(c) = self.authed_client(session).cloned() {
+            self.send_floor_snapshot(&c);
+        }
+    }
+
+    /// The floor state of `client`'s channel: TAKEN with the holder, or IDLE.
+    fn send_floor_snapshot(&self, client: &Client) {
+        use mp::rustptt_floor::Kind;
+        let Some(u) = self.user(client.session) else { return };
+        let f = match self.floor.holder(u.channel) {
+            Some(h) => floor_frame(Kind::Taken, u.channel, Some(h), None, None),
+            None => floor_frame(Kind::Idle, u.channel, None, None, None),
+        };
+        client.send(f);
     }
 
     /// Channels in tree order (parents before children).
@@ -512,6 +614,25 @@ fn user_state(client: &Client, u: &UserInfo) -> mp::UserState {
     }
 }
 
+fn floor_frame(
+    kind: mp::rustptt_floor::Kind,
+    channel: u32,
+    session: Option<u32>,
+    request_id: Option<u32>,
+    reason: Option<&str>,
+) -> Bytes {
+    frame(
+        MsgType::RustpttFloor,
+        &mp::RustpttFloor {
+            kind: Some(kind as i32),
+            request_id,
+            session,
+            channel_id: Some(channel),
+            reason: reason.map(Into::into),
+        },
+    )
+}
+
 fn reject(kind: mp::reject::RejectType, reason: &str) -> Bytes {
     frame(MsgType::Reject, &mp::Reject { r#type: Some(kind as i32), reason: Some(reason.into()) })
 }
@@ -550,19 +671,6 @@ pub enum Flow {
     Authenticate(Box<mp::Authenticate>),
 }
 
-/// Sends a relayed voice packet to one receiver: encrypted UDP if its UDP path is active,
-/// otherwise tunnelled over TCP. Safe to call from any thread (the denoise workers use it).
-pub(crate) fn deliver_voice(udp: &UdpSocket, to: &Client, packet: &[u8]) {
-    if to.udp_active.load(Ordering::Relaxed) {
-        if let Some(addr) = *to.udp_addr.lock().unwrap() {
-            let enc = to.crypt.lock().unwrap().encrypt(packet);
-            let _ = udp.try_send_to(&enc, addr);
-            return;
-        }
-    }
-    to.send_voice(tunnel_frame(packet));
-}
-
 /// Server-side denoise activity since the previous `take_counts` (all zero when denoise is off).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DenoiseCounts {
@@ -597,6 +705,8 @@ pub struct Server {
     /// State writes queued or running on the blocking pool (waited on at shutdown).
     state_writes: Arc<AtomicUsize>,
     pub udp: Arc<UdpSocket>,
+    /// Voice delivery (UDP or tunnel) and the terminator resend; shared with the denoise workers.
+    pub voice_out: Arc<VoiceOut>,
     udp_map: Mutex<HashMap<SocketAddr, Arc<Client>>>,
     /// Everyone's latest location and today's track. Lock order: world -> locations; never
     /// take world (or do I/O) while holding this.
@@ -656,10 +766,11 @@ impl Server {
         Ok(Self {
             cfg,
             epoch: Instant::now(),
-            world: Arc::new(Mutex::new(World { channels, conns: HashMap::new(), next_session: 1, state })),
+            world: Arc::new(Mutex::new(World { channels, conns: HashMap::new(), next_session: 1, state, floor: Floors::default() })),
             store: Arc::new(store),
             state_gen: AtomicU64::new(0),
             state_writes: Arc::new(AtomicUsize::new(0)),
+            voice_out: Arc::new(VoiceOut::new(udp.clone())),
             udp,
             udp_map: Mutex::new(HashMap::new()),
             locations,
@@ -774,6 +885,8 @@ impl Server {
         self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, client));
         let offline_name = match conn.phase {
             Phase::Authed(u) => {
+                let actions = w.floor.leave(u.channel, client.session, false, Instant::now());
+                w.emit_floor(actions);
                 let (voice_dropped, resyncs, path_switches) =
                     (client.queue.voice_dropped(), client.resyncs(), client.path_switches());
                 {
@@ -890,7 +1003,10 @@ impl Server {
     /// returned as `Flow::Authenticate` for the caller to await `authenticate` on.
     pub fn handle(&self, client: &Arc<Client>, ty: u16, body: &[u8]) -> Flow {
         client.touch(self.epoch);
-        let Some(ty) = MsgType::from_u16(ty) else { return Flow::Continue };
+        let Some(ty) = MsgType::from_u16(ty) else {
+            debug!(session = client.session, ty, "unknown message type ignored");
+            return Flow::Continue;
+        };
         let phase = {
             let w = self.world.lock().unwrap();
             match w.conns.get(&client.session).map(|c| &c.phase) {
@@ -1024,10 +1140,12 @@ impl Server {
         let existing = w
             .authed()
             .find(|(c, u)| c.session != client.session && u.name.eq_ignore_ascii_case(&name))
-            .map(|(c, _)| c.clone());
-        if let Some(old) = existing {
+            .map(|(c, u)| (c.clone(), u.channel));
+        if let Some((old, old_channel)) = existing {
             info!(old = old.session, new = client.session, name = %name, peer = %client.peer, "newer login replaces session");
             w.conns.remove(&old.session);
+            let actions = w.floor.leave(old_channel, old.session, false, Instant::now());
+            w.emit_floor(actions);
             self.udp_map.lock().unwrap().retain(|_, c| !Arc::ptr_eq(c, &old));
             self.forget_speaker(old.session);
             old.send(frame(
@@ -1090,6 +1208,8 @@ impl Server {
                 permissions: Some(u64::from(perms)),
             },
         ));
+        // Floor capability: one snapshot right after ServerSync.
+        w.send_floor_snapshot(client);
         client.send(frame(
             MsgType::ServerConfig,
             &mp::ServerConfig {
@@ -1188,6 +1308,10 @@ impl Server {
                 Ok(m) => self.log_upload(client, m),
                 Err(_) => debug!(session = client.session, "undecodable RustpttLog ignored"),
             },
+            MsgType::RustpttFloor => match mp::RustpttFloor::decode(body) {
+                Ok(m) => self.floor_message(client, m),
+                Err(_) => debug!(session = client.session, "undecodable RustpttFloor ignored"),
+            },
             MsgType::PermissionQuery => {
                 let Ok(m) = mp::PermissionQuery::decode(body) else { return Flow::Continue };
                 let w = self.world.lock().unwrap();
@@ -1202,6 +1326,30 @@ impl Server {
             _ => {}
         }
         Flow::Continue
+    }
+
+    /// REQUEST and RELEASE; every other kind is server-to-client and ignored. The channel is
+    /// the one the server has for the client, whatever `channel_id` says.
+    fn floor_message(&self, client: &Arc<Client>, m: mp::RustpttFloor) {
+        use mp::rustptt_floor::Kind;
+        let mut w = self.world.lock().unwrap();
+        let Some(channel) = w.user(client.session).map(|u| u.channel) else { return };
+        let now = Instant::now();
+        let actions = match m.kind() {
+            Kind::Request => w.floor.request(channel, client.session, m.request_id, now),
+            Kind::Release => w.floor.release_request(channel, client.session, now),
+            _ => return,
+        };
+        w.emit_floor(actions);
+    }
+
+    /// Floor timeouts (silence, tot); called every [`FLOOR_TICK`].
+    pub fn floor_tick(&self) {
+        let mut w = self.world.lock().unwrap();
+        let actions = w.floor.tick(Instant::now());
+        if !actions.is_empty() {
+            w.emit_floor(actions);
+        }
     }
 
     /// `CHECK` and `GET` from radios and phones; everything else (and stock clients) is ignored.
@@ -1372,6 +1520,7 @@ impl Server {
         }
         let mut update = mp::UserState { session: Some(target), actor: Some(actor), ..Default::default() };
         let mut changed = false;
+        let mut moved_from = None;
 
         if target == actor {
             let u = w.user_mut(actor).unwrap();
@@ -1406,6 +1555,7 @@ impl Server {
             }
             let u = w.user_mut(target).unwrap();
             if u.channel != channel {
+                moved_from = Some(u.channel);
                 u.channel = channel;
                 update.channel_id = Some(channel);
                 changed = true;
@@ -1415,6 +1565,9 @@ impl Server {
 
         if changed {
             w.broadcast(&frame(MsgType::UserState, &update));
+        }
+        if let Some(old) = moved_from {
+            w.floor_moved(old, target);
         }
     }
 
@@ -1459,13 +1612,17 @@ impl Server {
         }
         let doomed = w.subtree(channel);
         let doomed_set: HashSet<u32> = doomed.iter().copied().collect();
-        let moved: Vec<u32> = w.authed().filter(|(_, u)| doomed_set.contains(&u.channel)).map(|(c, _)| c.session).collect();
-        for s in moved {
+        let moved: Vec<(u32, u32)> =
+            w.authed().filter(|(_, u)| doomed_set.contains(&u.channel)).map(|(c, u)| (c.session, u.channel)).collect();
+        for &(s, _) in &moved {
             w.user_mut(s).unwrap().channel = dest;
             w.broadcast(&frame(
                 MsgType::UserState,
                 &mp::UserState { session: Some(s), actor: Some(client.session), channel_id: Some(dest), ..Default::default() },
             ));
+        }
+        for (s, old) in moved {
+            w.floor_moved(old, s);
         }
         for id in doomed.iter().rev() {
             w.channels.remove(id);
@@ -1515,37 +1672,59 @@ impl Server {
     }
 
     /// Routes one client voice packet (legacy format, already decrypted) to its listeners.
+    /// Normal channel talk goes through the floor arbiter: a non-holder's voice is dropped.
     pub fn route_voice(&self, sender: &Arc<Client>, packet: &[u8]) {
         if voice::packet_type(packet) != Some(voice::TYPE_OPUS) {
             return;
         }
         let target = voice::target(packet).unwrap_or(0);
-        let receivers: Vec<Arc<Client>> = {
-            let w = self.world.lock().unwrap();
+        let terminator = voice::parse_opus(packet).is_some_and(|p| p.terminator);
+        let (receivers, floor_actions) = {
+            let mut w = self.world.lock().unwrap();
             let Some(u) = w.user(sender.session) else { return };
             if u.self_mute {
                 return;
             }
+            let channel = u.channel;
             match target {
-                voice::TARGET_NORMAL => w
-                    .authed()
-                    .filter(|(c, ru)| c.session != sender.session && ru.channel == u.channel && !ru.self_deaf)
-                    .map(|(c, _)| c.clone())
-                    .collect(),
-                voice::TARGET_LOOPBACK => vec![sender.clone()],
+                voice::TARGET_NORMAL => {
+                    let (relay, actions) = w.floor.voice(channel, sender.session, terminator, Instant::now());
+                    if !relay {
+                        w.emit_floor(actions);
+                        return;
+                    }
+                    // TAKEN goes out before the voice it announces; IDLE after the terminator.
+                    let (after, before): (Vec<Action>, Vec<Action>) =
+                        actions.into_iter().partition(|a| matches!(a, Action::Idle { .. }));
+                    w.emit_floor(before);
+                    let receivers: Vec<Arc<Client>> = w
+                        .authed()
+                        .filter(|(c, ru)| c.session != sender.session && ru.channel == channel && !ru.self_deaf)
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    (receivers, after)
+                }
+                voice::TARGET_LOOPBACK => (vec![sender.clone()], vec![]),
                 _ => return, // whisper/shout targets are not supported
             }
         };
+        self.relay_voice(sender, packet, terminator, receivers);
+        // IDLE follows the relayed terminator.
+        if !floor_actions.is_empty() {
+            self.world.lock().unwrap().emit_floor(floor_actions);
+        }
+    }
+
+    fn relay_voice(&self, sender: &Arc<Client>, packet: &[u8], terminator: bool, receivers: Vec<Arc<Client>>) {
         #[cfg(feature = "denoise")]
         if let Some(pool) = &self.denoise {
-            let Some(p) = voice::parse_opus(packet) else { return };
             if receivers.is_empty() {
                 // Nobody listening: skip the neural work, but end the utterance cleanly.
-                if p.terminator {
+                if terminator {
                     pool.end_utterance(sender.session);
                 }
-            } else {
-                pool.submit(sender.session, packet.to_vec(), p.terminator, receivers);
+            } else if voice::parse_opus(packet).is_some() {
+                pool.submit(sender.session, packet.to_vec(), terminator, receivers);
             }
             return;
         }
@@ -1554,12 +1733,8 @@ impl Server {
         }
         let out = voice::relay(packet, 0, sender.session);
         for r in &receivers {
-            self.deliver_voice(r, &out);
+            self.voice_out.deliver(r, &out, terminator);
         }
-    }
-
-    fn deliver_voice(&self, to: &Arc<Client>, packet: &[u8]) {
-        deliver_voice(&self.udp, to, packet);
     }
 
     /// Handles one UDP datagram.
@@ -1592,6 +1767,7 @@ impl Server {
             },
         };
 
+        client.note_udp_rx();
         client.set_udp_active(true);
         match voice::packet_type(&plain) {
             Some(voice::TYPE_PING) => {

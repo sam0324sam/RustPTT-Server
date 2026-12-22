@@ -10,6 +10,7 @@ pub mod location;
 pub mod logs;
 #[cfg(feature = "denoise")]
 pub mod denoise;
+pub mod floor;
 pub mod net;
 pub mod ota;
 pub mod proto;
@@ -20,6 +21,7 @@ pub mod state;
 pub mod tls;
 pub mod varint;
 pub mod voice;
+pub mod voice_out;
 pub mod watchdog;
 
 pub use config::Config;

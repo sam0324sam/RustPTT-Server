@@ -18,12 +18,12 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use rustptt_denoise::{DenoiseConfig, Model, Outcome, Speaker, MAX_OPUS_PACKET};
-use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 pub use crate::server::DenoiseCounts;
-use crate::server::{deliver_voice, Client};
+use crate::server::Client;
 use crate::voice;
+use crate::voice_out::VoiceOut;
 
 const MAX_SHARD_QUEUE: usize = 64;
 
@@ -71,7 +71,7 @@ pub struct DenoisePool {
 impl DenoisePool {
     /// Starts `workers` threads (0 = CPU count clamped to 2..=16) on the shared model (loaded by
     /// the first, ~0.1 s) and blocks until all are ready. Fails if the model fails to load.
-    pub fn start(cfg: DenoiseConfig, workers: usize, udp: Arc<UdpSocket>) -> Result<Self, String> {
+    pub fn start(cfg: DenoiseConfig, workers: usize, out: Arc<VoiceOut>) -> Result<Self, String> {
         let n = match workers {
             0 => std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 16),
             n => n,
@@ -81,14 +81,14 @@ impl DenoisePool {
         for i in 0..n {
             let shard = Arc::new(Shard::default());
             pool.shards.push(shard.clone());
-            let (udp, ready_tx, counters) = (udp.clone(), ready_tx.clone(), pool.counters.clone());
+            let (out, ready_tx, counters) = (out.clone(), ready_tx.clone(), pool.counters.clone());
             let handle = std::thread::Builder::new()
                 .name(format!("denoise-{i}"))
                 .spawn(move || match Model::new(cfg) {
                     Ok(model) => {
                         let _ = ready_tx.send(Ok(()));
                         drop(ready_tx);
-                        run(&shard, &model, &udp, &counters);
+                        run(&shard, &model, &out, &counters);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -165,7 +165,7 @@ impl Drop for DenoisePool {
     }
 }
 
-fn run(shard: &Shard, model: &Model, udp: &UdpSocket, counters: &Counters) {
+fn run(shard: &Shard, model: &Model, voice_out: &VoiceOut, counters: &Counters) {
     let mut speakers: HashMap<u32, Speaker> = HashMap::new();
     let mut out = vec![0u8; MAX_OPUS_PACKET];
     loop {
@@ -200,7 +200,7 @@ fn run(shard: &Shard, model: &Model, udp: &UdpSocket, counters: &Counters) {
                 if let Some(pkt) = forward {
                     let relayed = voice::relay(&pkt, 0, sender);
                     for r in receivers.iter().filter(|r| !r.cancel.is_cancelled()) {
-                        deliver_voice(udp, r, &relayed);
+                        voice_out.deliver(r, &relayed, last);
                     }
                 }
             }
