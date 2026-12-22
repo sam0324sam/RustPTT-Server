@@ -11,6 +11,10 @@ pub const TYPE_PING: u8 = 1;
 pub const TYPE_SPEEX: u8 = 2;
 pub const TYPE_CELT_BETA: u8 = 3;
 pub const TYPE_OPUS: u8 = 4;
+/// RustPTT floor control: the header byte is `TYPE_FLOOR << 5` (low 5 bits 0), followed by the
+/// RustpttFloor protobuf bytes, exactly the body of a TCP type-103 message. Both directions,
+/// inside the per-client UDP crypto like voice and ping.
+pub const TYPE_FLOOR: u8 = 5;
 
 /// Target used by clients for normal talking (to the current channel).
 pub const TARGET_NORMAL: u8 = 0;

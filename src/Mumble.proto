@@ -792,4 +792,10 @@ message RustpttFloor {
 	optional uint32 session = 3;     // holder session (see Kind comments)
 	optional uint32 channel_id = 4;
 	optional string reason = 5;      // DENIED / REVOKED
+	// Per-channel floor sequence number, set by the server on every kind it sends: GRANTED and its
+	// TAKEN share the value of that grant, IDLE and REVOKED each take the next one, DENIED and the
+	// join snapshot carry the current one. The same message also travels in UDP type 5 (see
+	// docs), so copies arrive twice and out of order: a client drops a TAKEN / IDLE / REVOKED whose
+	// seq is not above the last one it applied for that channel.
+	optional uint32 seq = 6;
 }

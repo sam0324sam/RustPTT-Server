@@ -1,5 +1,6 @@
 //! Delivery of relayed voice to one receiver: encrypted UDP when that receiver's UDP is proven,
-//! otherwise the TCP tunnel; plus the terminator resend over UDP.
+//! otherwise the TCP tunnel; plus the terminator resend over UDP. Also the UDP copies of floor
+//! messages (UDP only; their TCP copy goes on the control stream).
 //!
 //! Terminator resend: a terminator relayed to a receiver over UDP is sent twice more, 20 ms and
 //! 40 ms later, by one timer thread. It is re-encrypted at send time (the receiver's OCB state
@@ -90,7 +91,7 @@ impl VoiceOut {
             let enc = to.crypt.lock().unwrap().encrypt(packet);
             let _ = self.udp.try_send_to(&enc, addr);
             if terminator {
-                self.schedule(to, packet, Instant::now());
+                self.schedule(to, packet, Instant::now(), &TERMINATOR_RESENDS);
             }
             return true;
         }
@@ -98,16 +99,29 @@ impl VoiceOut {
         false
     }
 
-    fn schedule(&self, to: &Arc<Client>, packet: &[u8], now: Instant) {
+    /// Sends a server-to-client datagram that is not relayed voice (a floor message) over UDP
+    /// only, when the receiver's UDP is proven; then again after each of `resends`. Returns
+    /// true if it went out. Never over the TCP tunnel: the caller sends the TCP copy itself.
+    pub fn send_datagram(&self, to: &Arc<Client>, packet: &[u8], resends: &[Duration]) -> bool {
+        let Some(addr) = to.udp_target() else { return false };
+        let enc = to.crypt.lock().unwrap().encrypt(packet);
+        let _ = self.udp.try_send_to(&enc, addr);
+        if !resends.is_empty() {
+            self.schedule(to, packet, Instant::now(), resends);
+        }
+        true
+    }
+
+    fn schedule(&self, to: &Arc<Client>, packet: &[u8], now: Instant, delays: &[Duration]) {
         if self.thread.is_none() {
             return;
         }
         let packet: Arc<[u8]> = packet.into();
         let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if q.stopping || q.heap.len() + TERMINATOR_RESENDS.len() > MAX_PENDING {
+        if q.stopping || q.heap.len() + delays.len() > MAX_PENDING {
             return;
         }
-        for d in TERMINATOR_RESENDS {
+        for &d in delays {
             let order = q.next_order;
             q.next_order += 1;
             q.heap.push(Reverse(Item { due: now + d, order, to: Arc::downgrade(to), packet: packet.clone() }));

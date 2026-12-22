@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::crypt::{CryptState, DecryptError};
-use crate::floor::{Action, Floors};
+use crate::floor::{Action, Floors, Requested};
 use crate::guard::{ip_key, AuthThrottle, LogGate, PreAuthGuard, PreAuthLimiter, AUTH_THROTTLE_MAX_IPS};
 use crate::loc_io::{LocDir, LocWriter};
 use crate::location::LocationStore;
@@ -461,6 +461,8 @@ pub struct World {
     state: State,
     /// Who holds the floor of each channel.
     pub floor: Floors,
+    /// For the UDP copies of floor messages.
+    voice_out: Arc<VoiceOut>,
 }
 
 impl World {
@@ -500,42 +502,72 @@ impl World {
         self.authed().filter(move |(_, u)| u.channel == channel).map(|(c, _)| c)
     }
 
-    /// Sends what the floor arbiter decided.
+    /// Sends what the floor arbiter decided: on TCP, and a UDP copy to every recipient whose
+    /// UDP is proven (the same rule as voice). TAKEN and IDLE, which every listener needs at
+    /// once, get one more UDP copy 20 ms later.
     fn emit_floor(&self, actions: Vec<Action>) {
         use mp::rustptt_floor::Kind;
         for a in actions {
             match a {
-                Action::Granted { to, channel, request_id } => {
-                    debug!(session = to, channel, "floor granted");
+                Action::Granted { to, channel, request_id, seq } => {
+                    debug!(session = to, channel, request_id, seq, "floor granted");
                     if let Some(c) = self.authed_client(to) {
-                        c.send(floor_frame(Kind::Granted, channel, Some(to), request_id, None));
+                        self.send_floor(c, &FloorMsg::new(Kind::Granted, channel, Some(to), request_id, None, seq), false);
                     }
                 }
-                Action::Denied { to, channel, request_id, holder, reason } => {
+                Action::Denied { to, channel, request_id, holder, reason, seq } => {
                     debug!(session = to, channel, holder, reason, "floor denied");
                     if let Some(c) = self.authed_client(to) {
-                        c.send(floor_frame(Kind::Denied, channel, holder, request_id, Some(reason)));
+                        let m = FloorMsg::new(Kind::Denied, channel, holder, request_id, Some(reason), seq);
+                        self.send_floor(c, &m, false);
                     }
                 }
-                Action::Taken { channel, holder } => {
-                    let f = floor_frame(Kind::Taken, channel, Some(holder), None, None);
+                Action::Taken { channel, holder, seq } => {
+                    let m = FloorMsg::new(Kind::Taken, channel, Some(holder), None, None, seq);
                     for c in self.members(channel).filter(|c| c.session != holder) {
-                        c.send(f.clone());
+                        self.send_floor(c, &m, true);
                     }
                 }
-                Action::Idle { channel, holder } => {
-                    let f = floor_frame(Kind::Idle, channel, Some(holder), None, None);
+                Action::Idle { channel, holder, seq } => {
+                    let m = FloorMsg::new(Kind::Idle, channel, Some(holder), None, None, seq);
                     for c in self.members(channel) {
-                        c.send(f.clone());
+                        self.send_floor(c, &m, true);
                     }
                 }
-                Action::Revoked { to, channel, reason } => {
+                Action::Revoked { to, channel, reason, seq } => {
                     info!(session = to, channel, reason, "floor revoked");
                     if let Some(c) = self.authed_client(to) {
-                        c.send(floor_frame(Kind::Revoked, channel, Some(to), None, Some(reason)));
+                        self.send_floor(c, &FloorMsg::new(Kind::Revoked, channel, Some(to), None, Some(reason), seq), false);
                     }
                 }
             }
+        }
+    }
+
+    /// One floor message to one client: TCP, plus UDP when its UDP is proven.
+    fn send_floor(&self, to: &Arc<Client>, m: &FloorMsg, resend: bool) {
+        to.send(m.tcp.clone());
+        let resends: &[Duration] = if resend { &FLOOR_UDP_RESENDS } else { &[] };
+        self.voice_out.send_datagram(to, &m.udp, resends);
+    }
+
+    /// The answer to a repeated REQUEST, again, on the path the repeat came by only.
+    fn resend_answer(&self, to: &Arc<Client>, a: Action, via_udp: bool) {
+        use mp::rustptt_floor::Kind;
+        let m = match a {
+            Action::Granted { channel, request_id, seq, .. } => {
+                FloorMsg::new(Kind::Granted, channel, Some(to.session), request_id, None, seq)
+            }
+            Action::Denied { channel, request_id, holder, reason, seq, .. } => {
+                FloorMsg::new(Kind::Denied, channel, holder, request_id, Some(reason), seq)
+            }
+            _ => return,
+        };
+        debug!(session = to.session, via_udp, "floor answer repeated");
+        if via_udp {
+            self.voice_out.send_datagram(to, &m.udp, &[]);
+        } else {
+            to.send(m.tcp);
         }
     }
 
@@ -553,11 +585,12 @@ impl World {
     fn send_floor_snapshot(&self, client: &Client) {
         use mp::rustptt_floor::Kind;
         let Some(u) = self.user(client.session) else { return };
+        let seq = self.floor.seq(u.channel);
         let f = match self.floor.holder(u.channel) {
-            Some(h) => floor_frame(Kind::Taken, u.channel, Some(h), None, None),
-            None => floor_frame(Kind::Idle, u.channel, None, None, None),
+            Some(h) => FloorMsg::new(Kind::Taken, u.channel, Some(h), None, None, seq),
+            None => FloorMsg::new(Kind::Idle, u.channel, None, None, None, seq),
         };
-        client.send(f);
+        client.send(f.tcp);
     }
 
     /// Channels in tree order (parents before children).
@@ -614,24 +647,39 @@ fn user_state(client: &Client, u: &UserInfo) -> mp::UserState {
     }
 }
 
-fn floor_frame(
-    kind: mp::rustptt_floor::Kind,
-    channel: u32,
-    session: Option<u32>,
-    request_id: Option<u32>,
-    reason: Option<&str>,
-) -> Bytes {
-    frame(
-        MsgType::RustpttFloor,
-        &mp::RustpttFloor {
+/// One RustpttFloor, encoded once for both paths: the TCP frame (type 103) and the plaintext UDP
+/// datagram (header `TYPE_FLOOR << 5`, then the same protobuf bytes).
+pub(crate) struct FloorMsg {
+    pub tcp: Bytes,
+    pub udp: Vec<u8>,
+}
+
+impl FloorMsg {
+    pub(crate) fn new(
+        kind: mp::rustptt_floor::Kind,
+        channel: u32,
+        session: Option<u32>,
+        request_id: Option<u32>,
+        reason: Option<&str>,
+        seq: u32,
+    ) -> Self {
+        let m = mp::RustpttFloor {
             kind: Some(kind as i32),
             request_id,
             session,
             channel_id: Some(channel),
             reason: reason.map(Into::into),
-        },
-    )
+            seq: Some(seq),
+        };
+        let mut udp = Vec::with_capacity(1 + m.encoded_len());
+        udp.push(voice::TYPE_FLOOR << 5);
+        m.encode(&mut udp).expect("a Vec grows");
+        Self { tcp: frame(MsgType::RustpttFloor, &m), udp }
+    }
 }
+
+/// When the UDP copy of a TAKEN or IDLE is sent once more (after the first).
+pub const FLOOR_UDP_RESENDS: [Duration; 1] = [Duration::from_millis(20)];
 
 fn reject(kind: mp::reject::RejectType, reason: &str) -> Bytes {
     frame(MsgType::Reject, &mp::Reject { r#type: Some(kind as i32), reason: Some(reason.into()) })
@@ -763,14 +811,22 @@ impl Server {
         let preauth = PreAuthLimiter::new(cfg.max_preauth_per_ip);
         let auth_throttle =
             AuthThrottle::new(cfg.auth_fail_limit, cfg.auth_fail_window, cfg.auth_ban, AUTH_THROTTLE_MAX_IPS);
+        let voice_out = Arc::new(VoiceOut::new(udp.clone()));
         Ok(Self {
             cfg,
             epoch: Instant::now(),
-            world: Arc::new(Mutex::new(World { channels, conns: HashMap::new(), next_session: 1, state, floor: Floors::default() })),
+            world: Arc::new(Mutex::new(World {
+                channels,
+                conns: HashMap::new(),
+                next_session: 1,
+                state,
+                floor: Floors::default(),
+                voice_out: voice_out.clone(),
+            })),
             store: Arc::new(store),
             state_gen: AtomicU64::new(0),
             state_writes: Arc::new(AtomicUsize::new(0)),
-            voice_out: Arc::new(VoiceOut::new(udp.clone())),
+            voice_out,
             udp,
             udp_map: Mutex::new(HashMap::new()),
             locations,
@@ -1309,7 +1365,7 @@ impl Server {
                 Err(_) => debug!(session = client.session, "undecodable RustpttLog ignored"),
             },
             MsgType::RustpttFloor => match mp::RustpttFloor::decode(body) {
-                Ok(m) => self.floor_message(client, m),
+                Ok(m) => self.floor_message(client, m, false),
                 Err(_) => debug!(session = client.session, "undecodable RustpttFloor ignored"),
             },
             MsgType::PermissionQuery => {
@@ -1328,16 +1384,26 @@ impl Server {
         Flow::Continue
     }
 
-    /// REQUEST and RELEASE; every other kind is server-to-client and ignored. The channel is
-    /// the one the server has for the client, whatever `channel_id` says.
-    fn floor_message(&self, client: &Arc<Client>, m: mp::RustpttFloor) {
+    /// REQUEST and RELEASE, from TCP or (`via_udp`) the UDP copy; every other kind is
+    /// server-to-client and ignored. The channel is the one the server has for the client,
+    /// whatever `channel_id` says. A copy of a REQUEST already answered gets that answer again,
+    /// only on the path the copy came by.
+    fn floor_message(&self, client: &Arc<Client>, m: mp::RustpttFloor, via_udp: bool) {
         use mp::rustptt_floor::Kind;
         let mut w = self.world.lock().unwrap();
         let Some(channel) = w.user(client.session).map(|u| u.channel) else { return };
         let now = Instant::now();
         let actions = match m.kind() {
-            Kind::Request => w.floor.request(channel, client.session, m.request_id, now),
-            Kind::Release => w.floor.release_request(channel, client.session, now),
+            Kind::Request => match w.floor.request(channel, client.session, m.request_id, now) {
+                Requested::Fresh(actions) => actions,
+                Requested::Duplicate(answer) => {
+                    if let Some(a) = answer {
+                        w.resend_answer(client, a, via_udp);
+                    }
+                    return;
+                }
+            },
+            Kind::Release => w.floor.release_request(channel, client.session, m.request_id, now),
             _ => return,
         };
         w.emit_floor(actions);
@@ -1771,6 +1837,10 @@ impl Server {
                 let _ = self.udp.try_send_to(&enc, from);
             }
             Some(voice::TYPE_OPUS) => self.route_voice(&client, &plain),
+            Some(voice::TYPE_FLOOR) => match mp::RustpttFloor::decode(&plain[1..]) {
+                Ok(m) => self.floor_message(&client, m, true),
+                Err(_) => debug!(session = client.session, "undecodable UDP RustpttFloor ignored"),
+            },
             _ => {}
         }
     }
